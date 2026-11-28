@@ -263,6 +263,7 @@ class PGConfigurator:
         "16": "settings_pg_16.csv",
         "17": "settings_pg_17.csv",
         "18": "settings_pg_18.csv",
+        "19": "settings_pg_19.csv",
     }
 
     conf_profiles = {
@@ -353,6 +354,7 @@ class PGConfigurator:
         "16": "2028-11-09",
         "17": "2029-11-08",
         "18": "2030-11-14",
+        "19": "2031-11-19",
     }
     support_horizon = "2026-09-03"
 
@@ -2860,18 +2862,24 @@ class PGConfigurator:
             )
 
         if "io_method" in config_res:
+            worker_setting = "io_workers" if "io_workers" in config_res else "io_max_workers"
+            workers = config_res[worker_setting]
+            if worker_setting == "io_workers":
+                scope = f"The {workers} workers serve every backend"
+            else:
+                scope = f"The shared worker pool scales up to {workers} workers"
             advisories.append(
                 advisory(
                     "io_method_worker_assumed",
                     "assumption",
-                    f"io_method={config_res['io_method']} with io_workers="
-                    f"{config_res['io_workers']}: PostgreSQL 18 runs asynchronous I/O through "
+                    f"io_method={config_res['io_method']} with {worker_setting}="
+                    f"{workers}: PostgreSQL {pg_version} runs asynchronous I/O through "
                     "worker processes on every platform, while io_uring needs a build with "
                     "--with-liburing and a kernel that permits it, neither of which this run "
-                    f"can see. The {config_res['io_workers']} workers serve every backend, and "
+                    f"can see. {scope}, and "
                     f"effective_io_concurrency={config_res['effective_io_concurrency']} bounds "
                     "the reads each backend keeps in flight; watch pg_stat_io before raising "
-                    "io_workers.",
+                    f"{worker_setting}.",
                     setting="io_method",
                     actual=config_res["io_method"],
                 )
@@ -3264,7 +3272,7 @@ class PGConfigurator:
             "--pg-version",
             help="PostgreSQL version, (default: %(default)s)",
             type=str,
-            choices=list(["9.6", "10", "11", "12", "13", "14", "15", "16", "17", "18"]),
+            choices=list(PGConfigurator.known_versions),
             default=mca["pg_version"],
         )
         parser.add_argument(

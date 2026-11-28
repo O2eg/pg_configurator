@@ -18,4 +18,5 @@ backend_common_alg_set = {
     "16": [{"__parent": "15"}],
     "17": [{"__parent": "16"}],
     "18": [{"__parent": "17"}],
+    "19": [{"__parent": "18"}, {"name": "escape_string_warning", "alg": "deprecated"}],
 }

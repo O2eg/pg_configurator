@@ -225,7 +225,7 @@ class TestPublicAPI(unittest.TestCase):
         with self.assertRaises(ValueError):
             configurator.settings_history(["18"])
         with self.assertRaises(ValueError):
-            configurator.settings_history(["18", "19"])
+            configurator.settings_history(["18", "20"])
 
         result = configurator.settings_history(["17", "18"])
         self.assertEqual(ResultCode.DONE, result.result_code)

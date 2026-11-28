@@ -154,7 +154,7 @@ class TestConfiguratorCore(unittest.TestCase):
             (("8", "16Gi"), {"min_conns": 1001, "max_conns": 1200, "conf_profiles": "profile_1c"}),
             (("8", "16Gi"), {"min_autovac_workers": 10, "max_autovac_workers": 4}),
             (("8", "16Gi"), {"min_maint_conns": 10, "max_maint_conns": 4}),
-            (("8", "16Gi"), {"pg_version": "19"}),
+            (("8", "16Gi"), {"pg_version": "20"}),
             (("8", "16Gi"), {"replication_enabled": "false"}),
         )
 

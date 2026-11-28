@@ -9,7 +9,7 @@
   kind, raw value, context provenance, and minimum deployment action.
 - Validates every core setting against a real `pg_settings` snapshot for the
   selected major and boot-tests generated base configurations on PostgreSQL
-  9.6–18.
+  9.6–19.
 - Gives [pg_play](https://github.com/O2eg/pg_play) and
   [pg_stand](https://github.com/O2eg/pg_stand) a
   deterministic configuration input so the
@@ -26,7 +26,7 @@ package and GitHub repository are named `pg_configurator`.
 The algorithm is empirical. Its output is a candidate for an isolated test,
 not a configuration that should be applied to production without validation.
 
-Supported PostgreSQL versions: 9.6 and 10–18. PostgreSQL 9.6–13 are retained
+Supported PostgreSQL versions: 9.6 and 10–19. PostgreSQL 9.6–13 are retained
 only for legacy stands and tests because the server majors are end-of-life;
 the generated artifact repeats that warning. The intended Python baseline is
 3.10–3.12.
@@ -260,7 +260,7 @@ machine running the command when their options are omitted.
 | `--db-disk-type=SATA\|SAS\|SSD\|NVME\|NETWORK` | `SSD` | Fallback storage class used only when no measured score is supplied. |
 | `--disk-score=0..100` | inferred | Measured composite storage score; one score consistently drives planner, I/O, and vacuum cost. |
 | `--db-duty=financial\|oltp\|mixed\|statistic` | `mixed` | Workload composition used for connections, memory, autovacuum, timeouts, checkpoints, parallelism, logging, and network baselines. |
-| `--pg-version=9.6\|10..18` | `18` | Target PostgreSQL major and rule/snapshot compatibility contract. |
+| `--pg-version=9.6\|10..19` | `18` | Target PostgreSQL major and rule/snapshot compatibility contract. |
 | `--platform=LINUX\|WINDOWS` | `LINUX` | Target OS; controls which TCP socket features can be emitted. |
 
 ### Replication, PITR, and WAL

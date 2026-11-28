@@ -1,6 +1,6 @@
 {
   "generator": "tools/export_web_data.py",
-  "package_version": "0.11.1",
+  "package_version": "0.12.0",
   "payload": {
     "base": {
       "DateStyle": [
@@ -3342,7 +3342,7 @@
       "enumvals"
     ],
     "counts": {
-      "distinct_names": 434,
+      "distinct_names": 460,
       "rows_by_version": {
         "10": 284,
         "11": 304,
@@ -3353,6 +3353,7 @@
         "16": 381,
         "17": 397,
         "18": 416,
+        "19": 440,
         "9.6": 276
       }
     },
@@ -5266,6 +5267,246 @@
           ]
         }
       },
+      "19": {
+        "absent": [
+          "escape_string_warning",
+          "io_workers"
+        ],
+        "changed": {
+          "auto_explain.log_extension_options": [
+            "string",
+            "",
+            "superuser",
+            "",
+            "",
+            ""
+          ],
+          "auto_explain.log_io": [
+            "bool",
+            "",
+            "superuser",
+            "",
+            "",
+            ""
+          ],
+          "autovacuum_analyze_score_weight": [
+            "real",
+            "",
+            "sighup",
+            "0",
+            "10",
+            ""
+          ],
+          "autovacuum_freeze_score_weight": [
+            "real",
+            "",
+            "sighup",
+            "0",
+            "10",
+            ""
+          ],
+          "autovacuum_max_parallel_workers": [
+            "integer",
+            "",
+            "sighup",
+            "0",
+            "1024",
+            ""
+          ],
+          "autovacuum_multixact_freeze_score_weight": [
+            "real",
+            "",
+            "sighup",
+            "0",
+            "10",
+            ""
+          ],
+          "autovacuum_vacuum_insert_score_weight": [
+            "real",
+            "",
+            "sighup",
+            "0",
+            "10",
+            ""
+          ],
+          "autovacuum_vacuum_score_weight": [
+            "real",
+            "",
+            "sighup",
+            "0",
+            "10",
+            ""
+          ],
+          "composite_type_mismatch": [
+            "enum",
+            "",
+            "superuser",
+            "",
+            "",
+            "{error,warn,disabled}"
+          ],
+          "debug_exec_backend": [
+            "bool",
+            "",
+            "internal",
+            "",
+            "",
+            ""
+          ],
+          "debug_print_raw_parse": [
+            "bool",
+            "",
+            "user",
+            "",
+            "",
+            ""
+          ],
+          "effective_wal_level": [
+            "enum",
+            "",
+            "internal",
+            "",
+            "",
+            "{minimal,replica,logical}"
+          ],
+          "enable_eager_aggregate": [
+            "bool",
+            "",
+            "user",
+            "",
+            "",
+            ""
+          ],
+          "hosts_file": [
+            "string",
+            "",
+            "postmaster",
+            "",
+            "",
+            ""
+          ],
+          "io_max_workers": [
+            "integer",
+            "",
+            "sighup",
+            "1",
+            "32",
+            ""
+          ],
+          "io_min_workers": [
+            "integer",
+            "",
+            "sighup",
+            "1",
+            "32",
+            ""
+          ],
+          "io_worker_idle_timeout": [
+            "integer",
+            "ms",
+            "sighup",
+            "0",
+            "2147483647",
+            ""
+          ],
+          "io_worker_launch_interval": [
+            "integer",
+            "ms",
+            "sighup",
+            "0",
+            "2147483647",
+            ""
+          ],
+          "log_autoanalyze_min_duration": [
+            "integer",
+            "ms",
+            "sighup",
+            "-1",
+            "2147483647",
+            ""
+          ],
+          "log_min_messages": [
+            "string",
+            "",
+            "superuser",
+            "",
+            "",
+            ""
+          ],
+          "max_repack_replication_slots": [
+            "integer",
+            "",
+            "postmaster",
+            "0",
+            "262143",
+            ""
+          ],
+          "min_eager_agg_group_size": [
+            "real",
+            "",
+            "user",
+            "0",
+            "1.79769e+308",
+            ""
+          ],
+          "output_plugin_libraries": [
+            "string",
+            "",
+            "superuser",
+            "",
+            "",
+            ""
+          ],
+          "password_expiration_warning_threshold": [
+            "integer",
+            "s",
+            "sighup",
+            "0",
+            "2147483647",
+            ""
+          ],
+          "server_version_num": [
+            "integer",
+            "",
+            "internal",
+            "190000",
+            "190000",
+            ""
+          ],
+          "ssl_sni": [
+            "bool",
+            "",
+            "sighup",
+            "",
+            "",
+            ""
+          ],
+          "timing_clock_source": [
+            "enum",
+            "",
+            "superuser",
+            "",
+            "",
+            "{auto,system}"
+          ],
+          "wal_receiver_timeout": [
+            "integer",
+            "ms",
+            "user",
+            "0",
+            "2147483647",
+            ""
+          ],
+          "wal_sender_shutdown_timeout": [
+            "integer",
+            "ms",
+            "user",
+            "-1",
+            "2147483647",
+            ""
+          ]
+        }
+      },
       "9.6": {
         "absent": [
           "allow_alter_system",
@@ -5774,6 +6015,6 @@
       }
     }
   },
-  "payload_digest": "sha256:47b17ee9c5678629a4ea33a6638834d9e340912ade1676e6bd858dc008c6a78a",
+  "payload_digest": "sha256:e21d6b73107e9aefadf1a535ea3264258d318d2fe5dd5fe732cbe974b473de0f",
   "schema_version": "pg_configurator/web-data-v1"
 }

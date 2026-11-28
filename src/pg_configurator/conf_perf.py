@@ -305,4 +305,9 @@ perf_alg_set = {
             "to_unit": "as_is",
         },
     ],
+    "19": [
+        {"__parent": "18"},
+        {"name": "io_workers", "alg": "deprecated"},
+        {"name": "io_max_workers", "alg": "io_workers", "to_unit": "as_is"},
+    ],
 }

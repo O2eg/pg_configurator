@@ -37,6 +37,7 @@ export const SUPPORTED_MAJORS = Object.freeze([
   '16',
   '17',
   '18',
+  '19',
 ]);
 
 /**

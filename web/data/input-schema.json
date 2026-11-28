@@ -1,6 +1,6 @@
 {
   "generator": "tools/export_web_data.py",
-  "package_version": "0.11.1",
+  "package_version": "0.12.0",
   "payload": {
     "counts": {
       "calculation": 35,
@@ -400,7 +400,8 @@
           "15",
           "16",
           "17",
-          "18"
+          "18",
+          "19"
         ],
         "default": "18",
         "default_source": "static",
@@ -836,6 +837,6 @@
       "prefix_chars": "-"
     }
   },
-  "payload_digest": "sha256:d0386a9daaf1aae5bead44d6fe9004b47c1961680f31d68b87abffb39122b7e4",
+  "payload_digest": "sha256:e420dd594a4393c8adc7177fa3e28a001a74ce5d1cfe42351939c31bba508e6d",
   "schema_version": "pg_configurator/web-data-v1"
 }

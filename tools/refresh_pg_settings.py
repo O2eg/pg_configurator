@@ -4,10 +4,11 @@
 from __future__ import annotations
 
 import argparse
+import shlex
 import subprocess
 from pathlib import Path
 
-VERSIONS = ("9.6", "10", "11", "12", "13", "14", "15", "16", "17", "18")
+VERSIONS = ("9.6", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19")
 QUERY = r"""
 COPY (
     SELECT
@@ -40,7 +41,7 @@ def fetch_snapshot(version: str) -> str:
                 "'pg_stat_statements,auto_explain'\\n\" >> /tmp/pgdata/postgresql.conf"
             ),
             "pg_ctl -D /tmp/pgdata -o '-c listen_addresses=' -w start >/dev/null",
-            f"psql -X -v ON_ERROR_STOP=1 -At -c {subprocess.list2cmdline([QUERY])}",
+            f"psql -X -v ON_ERROR_STOP=1 -At -c {shlex.quote(QUERY)}",
         )
     )
     command = [
@@ -71,7 +72,9 @@ def main() -> None:
     parser.add_argument("versions", nargs="*", choices=VERSIONS)
     args = parser.parse_args()
 
-    history_dir = Path(__file__).resolve().parents[1] / "pg_configurator" / "pg_settings_history"
+    history_dir = (
+        Path(__file__).resolve().parents[1] / "src" / "pg_configurator" / "pg_settings_history"
+    )
     for version in args.versions or VERSIONS:
         target = history_dir / snapshot_name(version)
         target.write_text(fetch_snapshot(version), encoding="utf-8")

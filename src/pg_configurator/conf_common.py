@@ -7,7 +7,7 @@ availability is a caller assertion until a deployment component performs a
 live target preflight.
 """
 
-SUPPORTED_PG_MAJORS = ("9.6", "10", "11", "12", "13", "14", "15", "16", "17", "18")
+SUPPORTED_PG_MAJORS = ("9.6", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19")
 
 EXTENSION_SPECS = {
     "auto_explain": {
@@ -183,6 +183,7 @@ common_alg_set = {
     ],
     "17": [{"__parent": "16"}],
     "18": [{"__parent": "17"}],
+    "19": [{"__parent": "18"}],
 }
 
 
@@ -218,6 +219,7 @@ common_profile_alg_sets = {
         "16": [{"__parent": "15"}],
         "17": [{"__parent": "16"}],
         "18": [{"__parent": "17"}],
+        "19": [{"__parent": "18"}],
     },
     "profile_backend_common": {
         "9.6": [
@@ -245,5 +247,6 @@ common_profile_alg_sets = {
         "16": [{"__parent": "15"}],
         "17": [{"__parent": "16"}],
         "18": [{"__parent": "17"}],
+        "19": [{"__parent": "18"}],
     },
 }

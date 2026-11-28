@@ -2386,18 +2386,23 @@ export function makeConf(cpuCores, ramValue, options, data) {
   }
 
   if (config_res.has('io_method')) {
+    const workerSetting = config_res.has('io_workers') ? 'io_workers' : 'io_max_workers';
+    const workers = config_res.get(workerSetting);
+    const scope = workerSetting === 'io_workers'
+      ? `The ${workers} workers serve every backend`
+      : `The shared worker pool scales up to ${workers} workers`;
     advisories.push(
       advisory(
         'io_method_worker_assumed',
         'assumption',
-        `io_method=${config_res.get('io_method')} with io_workers=` +
-          `${config_res.get('io_workers')}: PostgreSQL 18 runs asynchronous I/O through ` +
+        `io_method=${config_res.get('io_method')} with ${workerSetting}=` +
+          `${workers}: PostgreSQL ${pg_version} runs asynchronous I/O through ` +
           'worker processes on every platform, while io_uring needs a build with ' +
           '--with-liburing and a kernel that permits it, neither of which this run ' +
-          `can see. The ${config_res.get('io_workers')} workers serve every backend, and ` +
+          `can see. ${scope}, and ` +
           `effective_io_concurrency=${config_res.get('effective_io_concurrency')} bounds ` +
           'the reads each backend keeps in flight; watch pg_stat_io before raising ' +
-          'io_workers.',
+          `${workerSetting}.`,
         'io_method',
         config_res.get('io_method'),
       ),

@@ -1,11 +1,11 @@
 {
   "generator": "tools/export_web_data.py",
-  "package_version": "0.11.1",
+  "package_version": "0.12.0",
   "payload": {
     "counts": {
-      "deprecated_sentinels": 3,
+      "deprecated_sentinels": 6,
       "distinct_expressions": 86,
-      "rule_entries": 303
+      "rule_entries": 314
     },
     "deprecated_sentinel": "deprecated",
     "enums": {
@@ -981,7 +981,8 @@
             "15",
             "16",
             "17",
-            "18"
+            "18",
+            "19"
           ]
         },
         "online_analyze": {
@@ -997,7 +998,8 @@
             "15",
             "16",
             "17",
-            "18"
+            "18",
+            "19"
           ]
         },
         "pg_stat_statements": {
@@ -1013,7 +1015,8 @@
             "15",
             "16",
             "17",
-            "18"
+            "18",
+            "19"
           ]
         },
         "pg_store_plans": {
@@ -1029,7 +1032,8 @@
             "15",
             "16",
             "17",
-            "18"
+            "18",
+            "19"
           ]
         },
         "plantuner": {
@@ -1045,7 +1049,8 @@
             "15",
             "16",
             "17",
-            "18"
+            "18",
+            "19"
           ]
         }
       }
@@ -1060,7 +1065,8 @@
       "15",
       "16",
       "17",
-      "18"
+      "18",
+      "19"
     ],
     "profiles": {
       "ext_perf": {
@@ -1076,7 +1082,8 @@
           "15",
           "16",
           "17",
-          "18"
+          "18",
+          "19"
         ]
       },
       "profile_1c": {
@@ -1092,7 +1099,8 @@
           "15",
           "16",
           "17",
-          "18"
+          "18",
+          "19"
         ]
       },
       "profile_backend_common": {
@@ -1108,7 +1116,8 @@
           "15",
           "16",
           "17",
-          "18"
+          "18",
+          "19"
         ]
       },
       "profile_backend_perf": {
@@ -1124,7 +1133,8 @@
           "15",
           "16",
           "17",
-          "18"
+          "18",
+          "19"
         ]
       }
     },
@@ -1260,6 +1270,11 @@
         "18": [
           {
             "__parent": "17"
+          }
+        ],
+        "19": [
+          {
+            "__parent": "18"
           }
         ],
         "9.6": [
@@ -1476,6 +1491,11 @@
               "__parent": "17"
             }
           ],
+          "19": [
+            {
+              "__parent": "18"
+            }
+          ],
           "9.6": [
             {
               "const": "5s",
@@ -1587,6 +1607,11 @@
           "18": [
             {
               "__parent": "17"
+            }
+          ],
+          "19": [
+            {
+              "__parent": "18"
             }
           ],
           "9.6": [
@@ -1881,6 +1906,20 @@
           {
             "alg": "'1d' if replication_slot_budget else '0'",
             "name": "idle_replication_slot_timeout",
+            "to_unit": "as_is"
+          }
+        ],
+        "19": [
+          {
+            "__parent": "18"
+          },
+          {
+            "alg": "deprecated",
+            "name": "io_workers"
+          },
+          {
+            "alg": "io_workers",
+            "name": "io_max_workers",
             "to_unit": "as_is"
           }
         ],
@@ -2258,6 +2297,11 @@
               "__parent": "17"
             }
           ],
+          "19": [
+            {
+              "__parent": "18"
+            }
+          ],
           "9.6": [
             {
               "const": "15s",
@@ -2341,6 +2385,15 @@
           "18": [
             {
               "__parent": "17"
+            }
+          ],
+          "19": [
+            {
+              "__parent": "18"
+            },
+            {
+              "alg": "deprecated",
+              "name": "escape_string_warning"
             }
           ],
           "9.6": [
@@ -2485,6 +2538,15 @@
               "__parent": "17"
             }
           ],
+          "19": [
+            {
+              "__parent": "18"
+            },
+            {
+              "alg": "deprecated",
+              "name": "escape_string_warning"
+            }
+          ],
           "9.6": [
             {
               "const": "on",
@@ -2520,6 +2582,7 @@
           "16": [],
           "17": [],
           "18": [],
+          "19": [],
           "9.6": [
             {
               "const": "15s",
@@ -2575,7 +2638,8 @@
       "15",
       "16",
       "17",
-      "18"
+      "18",
+      "19"
     ],
     "to_unit_domain": [
       "MB",
@@ -2587,6 +2651,6 @@
       "s"
     ]
   },
-  "payload_digest": "sha256:569a958bdb4f399e79ecffed5673ded40bcea8d84d1ef496e4d16835a43b5fe6",
+  "payload_digest": "sha256:423a3068362de1bf83c3e644166b85c7bc599ce714639ecb1ac64a797787f071",
   "schema_version": "pg_configurator/web-data-v1"
 }

@@ -86,7 +86,7 @@ jobs:
           "${RUNNER_TEMP}/pg-configurator-wheel-smoke/bin/python" -m pip install dist/*.whl
           "${RUNNER_TEMP}/pg-configurator-wheel-smoke/bin/pg-configurator" --version
           "${RUNNER_TEMP}/pg-configurator-wheel-smoke/bin/pg-configurator" \
-            --db-cpu=8 --db-ram=16Gi --pg-version=18 --output-format=json \
+            --db-cpu=8 --db-ram=16Gi --pg-version=19 --output-format=json \
             > "${RUNNER_TEMP}/candidate.json"
           "${RUNNER_TEMP}/pg-configurator-wheel-smoke/bin/python" -m json.tool \
             "${RUNNER_TEMP}/candidate.json" >/dev/null
