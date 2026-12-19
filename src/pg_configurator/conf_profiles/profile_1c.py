@@ -11,7 +11,11 @@ alg_set_1c = {
         {"name": "standard_conforming_strings", "const": "off"},
         # ----------------------------------------------------------------------------------
         # Resource Consumption
-        {"name": "max_connections", "alg": "calc_connection_limit(1000, min_conns)"},
+        {
+            "name": "max_connections",
+            "alg": "calc_connection_limit(1000, min_conns)",
+            "to_unit": "as_is",
+        },
         {
             "name": "max_files_per_process",
             # The official 1C baseline is 8000. pg_stand must verify that the

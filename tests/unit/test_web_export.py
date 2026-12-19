@@ -85,10 +85,6 @@ class TestExportFreshness(unittest.TestCase):
         self.assertNotIn("%(default)s", common_conf["help"])
 
     def test_export_is_unaffected_by_a_prior_calculation(self):
-        # make_conf tags rules with _source and, through prepare_alg_set,
-        # that tag reaches the module-level rule data. The export describes the
-        # rules as authored, so calculating a configuration first must not
-        # change a single byte of it.
         from types import SimpleNamespace
 
         before = {

@@ -405,7 +405,9 @@ export function sizeTo(bytes, system = SYS_ISO, unit = null) {
       break;
     }
   }
-  return String(Math.trunc(amount / factor)) + postfix;
+  const value = Math.trunc(amount / factor);
+  if (system === SYS_PG && !postfix && value) postfix = 'B';
+  return String(value) + postfix;
 }
 
 const SIZE_PATTERN = /^\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+))\s*([A-Za-z]*)\s*$/;

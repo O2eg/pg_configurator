@@ -147,26 +147,17 @@ export function createRuleCallables(environment, enums) {
         pyMax(pyInt(4), multiply(cpu_threads, pyInt(2))),
       );
       const client_memory_budget = multiply(total_ram_in_bytes, client_mem_part);
-      const temp_buffers_value = pyMin(
-        pyMax(
-          default_temp_buffers_in_bytes,
-          divide(multiply(client_memory_budget, temp_buffers_part), active_query_sessions),
-        ),
-        multiply(pyInt(32), mebibyte),
-      );
-      const work_memory_budget = pyMax(
-        subtract(client_memory_budget, multiply(temp_buffers_value, active_query_sessions)),
-        multiply(
-          multiply(multiply(min_work_mem_in_bytes, active_query_sessions), work_mem_concurrency_factor),
-          hash_mem_multiplier,
-        ),
-      );
-      let work_mem_value = divide(
-        work_memory_budget,
-        multiply(multiply(active_query_sessions, work_mem_concurrency_factor), hash_mem_multiplier),
-      );
-      work_mem_value = pyMin(pyMax(work_mem_value, min_work_mem_in_bytes), duty_work_mem_cap_bytes);
-      return [work_mem_value, temp_buffers_value];
+      const perSession = numberOf(client_memory_budget) / numberOf(active_query_sessions);
+      const allocations = numberOf(work_mem_concurrency_factor) * numberOf(hash_mem_multiplier);
+      const minTemp = 100 * 8192;
+      if (perSession < minTemp + allocations * 64 * 1024) {
+        throw new PyValueError('client_mem_part cannot fit minimum temp_buffers and work_mem per active session');
+      }
+      const target = Math.min(32 * numberOf(mebibyte),
+        Math.max(numberOf(default_temp_buffers_in_bytes), perSession * numberOf(temp_buffers_part)));
+      const temp = Math.floor(Math.max(minTemp,
+        Math.min(target, perSession - numberOf(min_work_mem_in_bytes) * allocations)) / 8192) * 8192;
+      return [pyMin(pyFloat((perSession - temp) / allocations), duty_work_mem_cap_bytes), pyInt(temp)];
     },
   );
 

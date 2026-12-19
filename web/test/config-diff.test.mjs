@@ -238,3 +238,11 @@ test('sentinels have no suffix and text, counters, permission modes and redactio
   assert.equal(formatCurrentSettingValue('2', 'mystery', null), '2');
   assert.equal(formatCurrentSettingValue('100', 'ms', {vartype: 'string'}), '100');
 });
+
+test('the last assignment wins across parameter name case changes', () => {
+  const { entries } = parseUserConfig('fsync=on\nFSYNC=off\nlog_file_mode=0600');
+  const diff = diffConfigurations({ fsync: { value: 'on' }, log_file_mode: { value: '384' } }, entries, METADATA);
+  assert.deepEqual(diff.rows.map(({ name, yours }) => [name, yours]), [['fsync', 'off']]);
+  assert.equal(diff.matching, 1);
+  assert.equal(diff.unknown, 0);
+});

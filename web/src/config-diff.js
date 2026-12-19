@@ -77,11 +77,11 @@ export function parseConfText(text) {
     const line = stripConfComment(rawLine).trim();
     if (!line) continue;
     const match = CONF_ASSIGNMENT.exec(line);
-    if (match === null || CONF_DIRECTIVES.has(match[1])) {
+    if (match === null || CONF_DIRECTIVES.has(match[1].toLowerCase())) {
       skipped += 1;
       continue;
     }
-    entries.set(match[1], { value: unquoteConfValue(match[2]), unit: null });
+    entries.set(match[1].toLowerCase(), { value: unquoteConfValue(match[2]), unit: null });
   }
   return { entries, skipped };
 }
@@ -166,7 +166,7 @@ export function parseDelimitedText(text, delimiter) {
     let unit = null;
     if (columns.unit !== null) unit = cells[columns.unit] || null;
     else if (cells.length > 2 && UNIT_PATTERN.test(cells[2])) unit = cells[2];
-    entries.set(name, { value, unit });
+    entries.set(name.toLowerCase(), { value, unit });
   }
   return { entries, skipped, header };
 }
@@ -252,6 +252,8 @@ export function normalizeSettingValue(rawValue, sourceUnit, metadata) {
       : text;
   }
 
+  if (vartype === 'integer' && /^0[0-7]+$/.test(text)) return numericKey(Number.parseInt(text, 8));
+  if (vartype === 'integer' && /^0x[0-9a-f]+$/i.test(text)) return numericKey(Number.parseInt(text, 16));
   const match = NUMERIC_PATTERN.exec(text);
   if (match === null) return text;
   const amount = Number(match[1]);

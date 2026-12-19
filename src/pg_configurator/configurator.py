@@ -7,7 +7,9 @@ import math
 import os
 import re
 import socket
+import stat
 import sys
+import tempfile
 from enum import Enum
 
 import psutil
@@ -34,8 +36,17 @@ from pg_configurator.conf_profiles import (
     backend_perf_alg_set,
     ext_alg_set,
 )
-from pg_configurator.orchestration import artifact_hash, capabilities, envelope
+from pg_configurator.orchestration import capabilities, envelope
+from pg_configurator.result import Configuration
 from pg_configurator.rule_engine import RuleEvaluationError, RuleEvaluator
+from pg_configurator.tuning import (
+    WORKLOADS,
+    check_quorum,
+    client_memory,
+    duration_seconds,
+    parse_synchronous_standby_names,
+    replication_budget,
+)
 from pg_configurator.version import __version__
 
 # What this tool has to say about a configuration comes in three kinds, and
@@ -106,32 +117,6 @@ def unquote_postgresql_conf_value(value):
     return "".join(result)
 
 
-# The grammar of synchronous_standby_names (syncrep_gram.y): an optional ANY or
-# FIRST, an optional count, and a parenthesised list; or a bare list, which is
-# FIRST 1 in priority order. Mirrored in the JavaScript port verbatim.
-_SYNCHRONOUS_STANDBY_PATTERN = re.compile(
-    r"^\s*(?:(?P<method>ANY|FIRST)\s+)?(?:(?P<num>\d+)\s*)?\(\s*(?P<names>[^()]*?)\s*\)\s*$",
-    re.IGNORECASE,
-)
-
-
-def parse_synchronous_standby_names(text):
-    """Return (method, num_sync, standby_names) for a synchronous_standby_names value.
-
-    ``method`` is ``"ANY"``, ``"FIRST"`` or None for the bare and count-only
-    forms, which PostgreSQL treats as FIRST. ``*`` comes back as a name.
-    """
-    match = _SYNCHRONOUS_STANDBY_PATTERN.match(text)
-    if match is None:
-        method, num_sync, names_text = None, 1, text
-    else:
-        method = match.group("method").upper() if match.group("method") else None
-        num_sync = int(match.group("num")) if match.group("num") else 1
-        names_text = match.group("names")
-    names = [name.strip().strip('"') for name in names_text.split(",") if name.strip()]
-    return method, num_sync, names
-
-
 class UnitConverter:
     #            kilobytes         megabytes        gigabytes       terabytes
     # PG         kB                MB               GB              TB
@@ -166,6 +151,9 @@ class UnitConverter:
             if (unit is None and bytes / 10 >= factor) or unit == postfix:
                 break
         amount = int(bytes / factor)
+        # A bare PostgreSQL number means native GUC units (e.g. 8 kB pages).
+        if system == UnitConverter.sys_pg and not postfix and amount:
+            postfix = "B"
         return str(amount) + postfix
 
     @staticmethod
@@ -249,6 +237,15 @@ def parse_bool(value):
         return False
 
     raise argparse.ArgumentTypeError("expected one of: true, false, 1, 0, yes, no, on, off")
+
+
+class _ArgumentParser(argparse.ArgumentParser):
+    machine = False
+
+    def error(self, message):
+        if self.machine:
+            raise ValueError(message)
+        super().error(message)
 
 
 class PGConfigurator:
@@ -408,48 +405,47 @@ class PGConfigurator:
     def prepare_alg_set(tune_alg, source_name):
         if not isinstance(tune_alg, dict):
             raise ValueError(f"{source_name} must be a versioned rule mapping")
-        prepared_tune_alg = copy.deepcopy(tune_alg)
+        prepared = {}
+        for version, rules in PGConfigurator.iterate_alg_set(tune_alg):
+            parent = next((r["__parent"] for r in rules if "__parent" in r), None)
+            # Keep each assignment within the winning version, in profile order.
+            # Grouping by name resolves dependencies before evaluating the next setting.
+            local = {}
+            for rule in rules:
+                if "name" not in rule:
+                    continue
+                assignments = local.setdefault(rule["name"], [])
+                if rule.get("alg") == "deprecated":
+                    assignments.clear()
+                else:
+                    assignments.append(rule)
+            own = [rule for assignments in local.values() for rule in assignments]
+            inherited = [r for r in prepared.get(parent, ()) if r["name"] not in local]
+            prepared[version] = copy.deepcopy(own + inherited)
+        return prepared
 
-        for ver, version_alg_set in PGConfigurator.iterate_alg_set(tune_alg):
-            # inheritance, redefinition, deprecation
-
-            current_ver_deprecated_params = [
-                alg["name"]
-                for alg in version_alg_set
-                if "alg" in alg and alg["alg"] == "deprecated"
-            ]
-
-            prepared_tune_alg[ver] = [
-                p
-                for p in prepared_tune_alg[ver]
-                if "name" in p and p["name"] not in current_ver_deprecated_params
-            ]
-
-            prepared_tune_alg[ver] = [
-                alg
-                for alg in version_alg_set
-                if not ("alg" in alg and alg["alg"] == "deprecated") and "__parent" not in alg
-            ]
-
-            alg_set_current_version = prepared_tune_alg[ver]
-
-            alg_set_from_parent = []
-            if len([alg for alg in version_alg_set if "__parent" in alg]) > 0:
-                alg_set_from_parent = prepared_tune_alg[
-                    [alg for alg in version_alg_set if "__parent" in alg][0]["__parent"]
-                ]
-
-            prepared_tune_alg[ver].extend(
-                [
-                    alg
-                    for alg in alg_set_from_parent
-                    if "name" in alg
-                    and alg["name"] not in [alg["name"] for alg in alg_set_current_version]
-                    and alg["name"] not in current_ver_deprecated_params
-                ]
-            )
-
-        return prepared_tune_alg
+    def _resolve_rules(self, version, profiles):
+        """Overlay profiles in caller order, retaining the source of each effective rule."""
+        merged = {v: [dict(r, _source="base") for r in rows] for v, rows in perf_alg_set.items()}
+        for profile in profiles:
+            for v, rows in self.conf_profiles[profile]["alg_set"].items():
+                if v not in merged:
+                    raise ValueError(
+                        f"Profile {profile} contains unsupported PostgreSQL version {v}"
+                    )
+                merged[v].extend(dict(r, _source=profile) for r in rows)
+        result = self.prepare_alg_set(merged, "conf_perf")[version]
+        common = [("common", common_alg_set)]
+        common.extend(
+            (f"common:{p}", common_profile_alg_sets[p])
+            for p in profiles
+            if p in common_profile_alg_sets
+        )
+        for source, mapping in common:
+            rows = self.prepare_alg_set(mapping, source)[version]
+            result.extend(dict(r, _source=source) for r in rows)
+        result.extend(dict(r, _source="external") for r in copy.deepcopy(self.ext_params or []))
+        return result
 
     @staticmethod
     def _coerce_enum(value, enum_type, argument_name):
@@ -467,7 +463,11 @@ class PGConfigurator:
     @staticmethod
     def _validate_fraction_group(values, group_name):
         for name, value in values.items():
-            if isinstance(value, bool) or not isinstance(value, (int, float)):
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(value)
+            ):
                 raise ValueError(f"{name} must be a number")
             if value <= 0 or value > 1:
                 raise ValueError(f"{name} must be greater than 0 and not greater than 1")
@@ -478,7 +478,11 @@ class PGConfigurator:
     @classmethod
     def _validate_memory_budget_parts(cls, values):
         for name, value in values.items():
-            if isinstance(value, bool) or not isinstance(value, (int, float)):
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(value)
+            ):
                 raise ValueError(f"{name} must be a number")
             limit = cls.memory_budget_part_limits[name]
             if value <= 0 or value > limit:
@@ -688,6 +692,195 @@ class PGConfigurator:
             "unknown": "manual",
         }.get(context, "manual")
 
+    @staticmethod
+    def _validate_durability(
+        config_res, synchronous_standby_names, pitr_enabled, replication_enabled
+    ):
+        if (
+            unquote_postgresql_conf_value(config_res["synchronous_standby_names"])
+            != synchronous_standby_names
+        ):
+            raise ValueError("Set synchronous_standby_names through the topology inputs")
+        if config_res.get("full_page_writes") != "on" or config_res.get("fsync") != "on":
+            raise ValueError("Bundled safety invariant requires fsync=on and full_page_writes=on")
+        if config_res.get("synchronous_commit") == "remote_apply" and not (
+            synchronous_standby_names.strip()
+        ):
+            raise ValueError("synchronous_commit=remote_apply requires synchronous_standby_names")
+        if config_res.get("synchronous_commit") not in {"on", "remote_apply"}:
+            raise ValueError(
+                "Bundled safety invariant requires synchronous_commit=on or remote_apply"
+            )
+        if config_res.get("wal_level") == "minimal" and (pitr_enabled or replication_enabled):
+            raise ValueError("wal_level=minimal conflicts with PITR or replication")
+        if config_res.get("logging_collector") != "on" or "csvlog" not in config_res.get(
+            "log_destination", ""
+        ):
+            raise ValueError("Bundled observability invariant requires CSV logging collector")
+        preloaded_libraries = {
+            library.strip()
+            for library in config_res.get("shared_preload_libraries", "").strip("'").split(",")
+            if library.strip()
+        }
+        if not MANDATORY_COMMON_EXTENSIONS.issubset(preloaded_libraries):
+            raise ValueError(
+                "Bundled observability invariant requires auto_explain and pg_stat_statements"
+            )
+
+    @staticmethod
+    def _validate_workers(
+        config_res, major_version, replicas, subscriptions, extension_worker_reserve, outage
+    ):
+        max_worker_processes = int(config_res["max_worker_processes"])
+        max_parallel_workers = int(
+            config_res.get("max_parallel_workers", config_res["max_parallel_workers_per_gather"])
+        )
+        max_logical_workers = int(config_res.get("max_logical_replication_workers", 0))
+        if int(config_res["max_wal_senders"]) < replicas + subscriptions:
+            raise ValueError("max_wal_senders cannot serve the declared replication topology")
+        if "idle_replication_slot_timeout" in config_res:
+            timeout = duration_seconds(config_res["idle_replication_slot_timeout"])
+            if timeout and timeout <= outage:
+                raise ValueError(
+                    "idle_replication_slot_timeout must exceed replica_outage_tolerance"
+                )
+        if subscriptions:
+            sync = int(config_res["max_sync_workers_per_subscription"])
+            apply = int(config_res.get("max_parallel_apply_workers_per_subscription", 0))
+            required = subscriptions + max(1, sync)
+            if (
+                max_logical_workers < required + apply
+                or int(config_res["max_replication_slots"]) < required
+                or (
+                    major_version >= 18
+                    and int(config_res["max_active_replication_origins"]) < required
+                )
+            ):
+                raise ValueError(
+                    "Insufficient logical replication capacity for logical_subscription_count"
+                )
+        required_worker_processes = (
+            max_parallel_workers + max_logical_workers + extension_worker_reserve + 2
+        )
+        if max_worker_processes < required_worker_processes:
+            raise ValueError(
+                "max_worker_processes must reserve capacity for parallel, logical, "
+                "extension, and maintenance workers"
+            )
+        if int(config_res.get("max_sync_workers_per_subscription", 0)) > max_logical_workers:
+            raise ValueError("max_sync_workers_per_subscription exceeds logical worker capacity")
+        if (
+            int(config_res.get("max_parallel_apply_workers_per_subscription", 0))
+            > max_logical_workers
+        ):
+            raise ValueError(
+                "max_parallel_apply_workers_per_subscription exceeds logical worker capacity"
+            )
+        if int(config_res["max_parallel_workers_per_gather"]) > max_worker_processes:
+            raise ValueError("max_parallel_workers_per_gather exceeds worker-process capacity")
+        if int(config_res.get("max_parallel_maintenance_workers", 0)) > max_parallel_workers:
+            raise ValueError("max_parallel_maintenance_workers exceeds parallel worker capacity")
+        if "autovacuum_max_parallel_workers" in config_res:
+            vacuum_demand = int(config_res["autovacuum_max_parallel_workers"]) * int(
+                config_res["autovacuum_max_workers"]
+            )
+            if vacuum_demand > max(0, max_parallel_workers - 1):
+                raise ValueError("autovacuum_max_parallel_workers exceeds shared parallel budget")
+        if "io_min_workers" in config_res and int(config_res["io_min_workers"]) > int(
+            config_res["io_max_workers"]
+        ):
+            raise ValueError("io_min_workers must not exceed io_max_workers")
+
+    @staticmethod
+    def _validate_resource_limits(
+        config_res,
+        major_version,
+        selected_profiles,
+        setting_bytes,
+        settings_metadata,
+        statistics_tiers,
+        checkpoint_timeout_seconds,
+    ):
+        reserved_connection_total = int(config_res["superuser_reserved_connections"]) + int(
+            config_res.get("reserved_connections", 0)
+        )
+        if reserved_connection_total >= int(config_res["max_connections"]):
+            raise ValueError(
+                "superuser_reserved_connections plus reserved_connections must be below "
+                "max_connections"
+            )
+        if setting_bytes("effective_cache_size") < setting_bytes("shared_buffers"):
+            raise ValueError("effective_cache_size must not be below shared_buffers")
+        if setting_bytes("min_wal_size") > setting_bytes("max_wal_size"):
+            raise ValueError("min_wal_size must not exceed max_wal_size")
+        if int(config_res["max_pred_locks_per_transaction"]) > int(
+            config_res["max_locks_per_transaction"]
+        ):
+            raise ValueError(
+                "max_pred_locks_per_transaction must not exceed max_locks_per_transaction"
+            )
+        for predicate_lock_setting in (
+            "max_pred_locks_per_page",
+            "max_pred_locks_per_relation",
+        ):
+            if int(config_res.get(predicate_lock_setting, 0)) > int(
+                config_res["max_pred_locks_per_transaction"]
+            ):
+                raise ValueError(
+                    f"{predicate_lock_setting} must not exceed max_pred_locks_per_transaction"
+                )
+        if int(config_res.get("autovacuum_worker_slots", 0)) and int(
+            config_res["autovacuum_max_workers"]
+        ) > int(config_res["autovacuum_worker_slots"]):
+            raise ValueError("autovacuum_max_workers exceeds autovacuum_worker_slots")
+        if int(config_res["default_statistics_target"]) not in statistics_tiers:
+            raise ValueError("default_statistics_target must use a bounded statistics tier")
+        if "jit" in config_res:
+            if float(config_res["jit_inline_above_cost"]) < float(config_res["jit_above_cost"]):
+                raise ValueError("jit_inline_above_cost must not be below jit_above_cost")
+            if float(config_res["jit_optimize_above_cost"]) < float(config_res["jit_above_cost"]):
+                raise ValueError("jit_optimize_above_cost must not be below jit_above_cost")
+        if "io_max_combine_limit" in config_res and setting_bytes(
+            "io_combine_limit"
+        ) > setting_bytes("io_max_combine_limit"):
+            raise ValueError("io_combine_limit must not exceed io_max_combine_limit")
+        if "vacuum_buffer_usage_limit" in config_res:
+            vacuum_bytes = setting_bytes("vacuum_buffer_usage_limit")
+            # PostgreSQL itself caps a legal 128 kB request to 1/8 of a small pool.
+            if 0 < vacuum_bytes < 128 * 1024:
+                raise ValueError("vacuum_buffer_usage_limit must be zero or at least 128kB")
+            if vacuum_bytes > max(128 * 1024, setting_bytes("shared_buffers") / 8):
+                raise ValueError("vacuum_buffer_usage_limit must not exceed shared_buffers / 8")
+        if "profile_1c" in selected_profiles:
+            minimum_locks = 1024 if major_version >= 19 else 512
+            if int(config_res["max_locks_per_transaction"]) < minimum_locks:
+                raise ValueError(
+                    f"profile_1c requires at least {minimum_locks} locks per transaction"
+                )
+            if int(config_res["max_parallel_workers_per_gather"]) != 0:
+                raise ValueError("profile_1c requires parallel query execution to be disabled")
+            if config_res.get("enable_mergejoin") != "off":
+                raise ValueError("profile_1c requires enable_mergejoin=off")
+            if "jit" in config_res and config_res["jit"] != "off":
+                raise ValueError("profile_1c requires jit=off")
+
+        if duration_seconds(config_res["checkpoint_timeout"]) != checkpoint_timeout_seconds:
+            raise ValueError("A checkpoint_timeout override must be a constant for WAL sizing")
+
+        def timeout_seconds(name):
+            return duration_seconds(config_res[name], settings_metadata[name]["unit"])
+
+        if timeout_seconds("lock_timeout") >= timeout_seconds("statement_timeout"):
+            raise ValueError("lock_timeout must be shorter than statement_timeout")
+        if "transaction_timeout" in config_res and timeout_seconds("transaction_timeout") <= max(
+            timeout_seconds("statement_timeout"),
+            timeout_seconds("idle_in_transaction_session_timeout"),
+        ):
+            raise ValueError(
+                "transaction_timeout must exceed statement_timeout and "
+                "idle_in_transaction_session_timeout"
+            )
+
     def make_conf(
         self,
         cpu_cores,
@@ -730,6 +923,7 @@ class PGConfigurator:
         pg_version = str(pg_version)
         if pg_version not in self.known_versions:
             raise ValueError(f"Unsupported PostgreSQL version: {pg_version}")
+        major_version = get_major_version(pg_version)
 
         disk_type = self._coerce_enum(disk_type, DiskType, "disk_type")
         duty_db = self._coerce_enum(duty_db, DutyDB, "duty_db")
@@ -762,7 +956,7 @@ class PGConfigurator:
         if synchronous_standby_names.strip() and not replication_enabled:
             raise ValueError("synchronous_standby_names requires physical or logical replication")
         sync_method, sync_required, sync_candidates = parse_synchronous_standby_names(
-            synchronous_standby_names
+            synchronous_standby_names, pg_version
         )
         if sync_method is not None and pg_version == "9.6":
             raise ValueError(
@@ -814,11 +1008,12 @@ class PGConfigurator:
         if disk_score is not None:
             if isinstance(disk_score, bool) or not isinstance(disk_score, (int, float)):
                 raise ValueError("disk_score must be a number")
-            if disk_score < 0 or disk_score > 100:
+            if not math.isfinite(disk_score) or disk_score < 0 or disk_score > 100:
                 raise ValueError("disk_score must be between 0 and 100")
         if (
             isinstance(work_mem_concurrency_factor, bool)
             or not isinstance(work_mem_concurrency_factor, (int, float))
+            or not math.isfinite(work_mem_concurrency_factor)
             or work_mem_concurrency_factor < 1
         ):
             raise ValueError("work_mem_concurrency_factor must be a number not less than 1")
@@ -827,7 +1022,11 @@ class PGConfigurator:
             reserved_ram_percent, (int, float)
         ):
             raise ValueError("reserved_ram_percent must be a number")
-        if reserved_ram_percent < 0 or reserved_ram_percent >= 100:
+        if (
+            not math.isfinite(reserved_ram_percent)
+            or reserved_ram_percent < 0
+            or reserved_ram_percent >= 100
+        ):
             raise ValueError(
                 "reserved_ram_percent must be greater than or equal to 0 and less than 100"
             )
@@ -881,7 +1080,7 @@ class PGConfigurator:
         backend_memory_reserve_in_bytes = 10 * mebibyte
 
         total_cpu_cores = UnitConverter.size_cpu_to_ncores(cpu_cores)
-        if total_cpu_cores <= 0:
+        if not math.isfinite(total_cpu_cores) or total_cpu_cores <= 0:
             raise ValueError("cpu_cores must be greater than 0")
         cpu_threads = max(1, math.floor(total_cpu_cores))
 
@@ -950,32 +1149,13 @@ class PGConfigurator:
                 "memory parts so that more headroom is left for backends"
             )
 
+        workload = WORKLOADS[duty_db.value]
         connections_per_cpu = 5 if duty_db == DutyDB.OLTP else 4
-        duty_work_mem_cap_bytes = {
-            DutyDB.FINANCIAL: 16 * mebibyte,
-            DutyDB.OLTP: 32 * mebibyte,
-            DutyDB.MIXED: 64 * mebibyte,
-            DutyDB.STATISTIC: 256 * mebibyte,
-        }[duty_db]
+        duty_work_mem_cap_bytes = workload["duty_work_mem_cap_bytes"]
         autovacuum_cpu_divisor = 6 if duty_db == DutyDB.OLTP else 8
-        autovacuum_naptime = {
-            DutyDB.FINANCIAL: "30s",
-            DutyDB.OLTP: "20s",
-            DutyDB.MIXED: "30s",
-            DutyDB.STATISTIC: "30s",
-        }[duty_db]
-        autovacuum_vacuum_scale_factor = {
-            DutyDB.FINANCIAL: 0.02,
-            DutyDB.OLTP: 0.015,
-            DutyDB.MIXED: 0.02,
-            DutyDB.STATISTIC: 0.02,
-        }[duty_db]
-        autovacuum_analyze_scale_factor = {
-            DutyDB.FINANCIAL: 0.01,
-            DutyDB.OLTP: 0.0075,
-            DutyDB.MIXED: 0.01,
-            DutyDB.STATISTIC: 0.01,
-        }[duty_db]
+        autovacuum_naptime = workload["autovacuum_naptime"]
+        autovacuum_vacuum_scale_factor = workload["autovacuum_vacuum_scale_factor"]
+        autovacuum_analyze_scale_factor = workload["autovacuum_analyze_scale_factor"]
 
         def calc_cpu_scale(v_min, v_max):
             if v_min > v_max:
@@ -1013,27 +1193,14 @@ class PGConfigurator:
 
             active_query_sessions = min(connection_count, max(4, cpu_threads * 2))
             client_memory_budget = total_ram_in_bytes * client_mem_part
-            temp_buffers_value = min(
-                max(
-                    default_temp_buffers_in_bytes,
-                    client_memory_budget * temp_buffers_part / active_query_sessions,
-                ),
-                32 * mebibyte,
+            return client_memory(
+                client_memory_budget / active_query_sessions,
+                temp_buffers_part,
+                work_mem_concurrency_factor * hash_mem_multiplier,
+                default_temp_buffers_in_bytes,
+                min_work_mem_in_bytes,
+                duty_work_mem_cap_bytes,
             )
-            work_memory_budget = max(
-                client_memory_budget - temp_buffers_value * active_query_sessions,
-                min_work_mem_in_bytes
-                * active_query_sessions
-                * work_mem_concurrency_factor
-                * hash_mem_multiplier,
-            )
-            work_mem_value = work_memory_budget / (
-                active_query_sessions * work_mem_concurrency_factor * hash_mem_multiplier
-            )
-            work_mem_value = min(
-                max(work_mem_value, min_work_mem_in_bytes), duty_work_mem_cap_bytes
-            )
-            return work_mem_value, temp_buffers_value
 
         maint_max_conns = int(
             min(max(min_maint_conns, math.ceil(cpu_threads / 8)), max_maint_conns)
@@ -1061,7 +1228,9 @@ class PGConfigurator:
             return (system_scores / 100) * (v_max - v_min) + v_min
 
         max_connections_value = calc_connection_scale(min_conns, max_conns)
-        shared_buffers_bytes = total_ram_in_bytes * shared_buffers_part
+        shared_buffers_bytes = total_ram_in_bytes * shared_buffers_part // page_size * page_size
+        if shared_buffers_bytes < 16 * page_size:
+            raise ValueError("shared_buffers_part cannot fit the minimum 16 shared_buffers pages")
         maintenance_budget_bytes = total_ram_in_bytes * maintenance_mem_part
         maintenance_work_mem_bytes = min(
             maintenance_budget_bytes * maintenance_conns_mem_part / maint_max_conns,
@@ -1087,6 +1256,14 @@ class PGConfigurator:
             1024 * mebibyte,
         )
 
+        if min(maintenance_work_mem_bytes, autovacuum_work_mem_bytes) < (
+            64 * 1024 if major_version >= 17 else mebibyte
+        ):
+            raise ValueError(
+                "maintenance_mem_part cannot fit minimum maintenance_work_mem "
+                "and autovacuum_work_mem"
+            )
+
         if cpu_threads < 2 or total_ram_in_bytes < 2 * gibibyte:
             parallel_worker_budget = 0
         else:
@@ -1108,18 +1285,28 @@ class PGConfigurator:
                 cpu_parallel_worker_budget,
                 ram_parallel_worker_budget,
             )
-        logical_worker_budget = (
-            min(16, max(2, logical_subscription_count * 2 + 2))
-            if replication_mode == ReplicationMode.LOGICAL
-            else 0
-        )
+        effective_replica_count = replica_count if replication_enabled else 0
+        effective_logical_subscriptions = logical_subscription_count
         extension_worker_reserve = 4 if common_conf or conf_profiles else 2
-        worker_process_budget = min(
-            64,
-            max(
-                8,
-                parallel_worker_budget + logical_worker_budget + extension_worker_reserve + 2,
-            ),
+        replication = replication_budget(
+            replication_enabled,
+            replication_mode == ReplicationMode.LOGICAL,
+            effective_replica_count,
+            logical_subscription_count,
+            parallel_worker_budget,
+            extension_worker_reserve,
+            major_version,
+        )
+        replication_slot_budget = replication.slots
+        wal_sender_budget = replication.senders
+        logical_worker_budget = replication.logical_workers
+        worker_process_budget = replication.worker_processes
+        check_quorum(
+            sync_required,
+            sync_candidates,
+            effective_replica_count,
+            logical_subscription_count,
+            wal_sender_budget,
         )
         parallel_workers_per_gather = min(
             parallel_worker_budget,
@@ -1139,47 +1326,10 @@ class PGConfigurator:
                 DutyDB.STATISTIC: 8,
             }[duty_db],
         )
-        parallel_setup_cost = {
-            DutyDB.FINANCIAL: 2000,
-            DutyDB.OLTP: 1500,
-            DutyDB.MIXED: 1000,
-            DutyDB.STATISTIC: 500,
-        }[duty_db]
-        parallel_tuple_cost = {
-            DutyDB.FINANCIAL: 0.15,
-            DutyDB.OLTP: 0.12,
-            DutyDB.MIXED: 0.10,
-            DutyDB.STATISTIC: 0.05,
-        }[duty_db]
-        min_parallel_table_scan_size = {
-            DutyDB.FINANCIAL: "32MB",
-            DutyDB.OLTP: "16MB",
-            DutyDB.MIXED: "8MB",
-            DutyDB.STATISTIC: "4MB",
-        }[duty_db]
-        min_parallel_index_scan_size = {
-            DutyDB.FINANCIAL: "2MB",
-            DutyDB.OLTP: "1MB",
-            DutyDB.MIXED: "512kB",
-            DutyDB.STATISTIC: "256kB",
-        }[duty_db]
-        sync_workers_per_subscription = (
-            min(4, max(1, logical_worker_budget // 2)) if logical_worker_budget else 0
-        )
-        parallel_apply_workers = min(4, max(0, logical_worker_budget - 2))
-
-        effective_replica_count = replica_count if replication_enabled else 0
-        effective_logical_subscriptions = (
-            logical_subscription_count if replication_mode == ReplicationMode.LOGICAL else 0
-        )
-        replication_slot_budget = (
-            effective_replica_count + effective_logical_subscriptions + 2
-            if replication_enabled
-            else 0
-        )
-        wal_sender_budget = (
-            replication_slot_budget + effective_replica_count + 2 if replication_enabled else 0
-        )
+        parallel_setup_cost = workload["parallel_setup_cost"]
+        parallel_tuple_cost = workload["parallel_tuple_cost"]
+        min_parallel_table_scan_size = workload["min_parallel_table_scan_size"]
+        min_parallel_index_scan_size = workload["min_parallel_index_scan_size"]
         wal_level = (
             "logical"
             if replication_mode == ReplicationMode.LOGICAL
@@ -1188,20 +1338,16 @@ class PGConfigurator:
             else "minimal"
         )
         synchronous_commit = self.calc_synchronous_commit(duty_db, synchronous_standby_names)
-        max_standby_streaming_delay = {
-            DutyDB.FINANCIAL: "30s",
-            DutyDB.OLTP: "45s",
-            DutyDB.MIXED: "60s",
-            DutyDB.STATISTIC: "5min",
-        }[duty_db]
+        max_standby_streaming_delay = workload["max_standby_streaming_delay"]
 
-        checkpoint_timeout_seconds = {
-            DutyDB.FINANCIAL: 300,
-            DutyDB.OLTP: 600,
-            DutyDB.MIXED: 900,
-            DutyDB.STATISTIC: 1800,
-        }[duty_db]
-        checkpoint_timeout = f"{checkpoint_timeout_seconds // 60}min"
+        prepared_alg_set = self._resolve_rules(pg_version, selected_profiles)
+        checkpoint_timeout = workload["checkpoint_timeout"]
+        checkpoint_rule = next(
+            r for r in reversed(prepared_alg_set) if r["name"] == "checkpoint_timeout"
+        )
+        checkpoint_timeout_seconds = duration_seconds(
+            checkpoint_rule.get("const", checkpoint_timeout)
+        )
         max_wal_size_bytes = min(
             max(
                 peak_wal_rate_in_bytes * checkpoint_timeout_seconds * 2,
@@ -1257,7 +1403,7 @@ class PGConfigurator:
         # Before 18 both settings are posix_fadvise read-ahead hints, and a
         # Windows build has no posix_fadvise: it refuses any value but 0 at
         # startup. 18 issues its own asynchronous I/O and lifts the restriction.
-        io_prefetch_available = platform != Platform.WINDOWS or get_major_version(pg_version) >= 18
+        io_prefetch_available = platform != Platform.WINDOWS or major_version >= 18
         if not io_prefetch_available:
             effective_io_concurrency = 0
             maintenance_io_concurrency = 0
@@ -1272,12 +1418,16 @@ class PGConfigurator:
                 DutyDB.MIXED: 512 * 1024 if disk_scores >= 75 else 256 * 1024,
                 DutyDB.STATISTIC: 1024 * 1024 if disk_scores >= 75 else 512 * 1024,
             }[duty_db]
-        if get_major_version(pg_version) == 17:
+        if major_version == 17:
             io_combine_limit_bytes = min(io_combine_limit_bytes, 256 * 1024)
         io_max_combine_limit_bytes = io_combine_limit_bytes
 
+        # Apply the same unit truncation as the generated setting before sizing VACUUM.
+        formatted_shared_bytes = UnitConverter.size_from(
+            UnitConverter.size_to(shared_buffers_bytes, UnitConverter.sys_pg), UnitConverter.sys_pg
+        )
         vacuum_buffer_usage_limit_bytes = min(
-            shared_buffers_bytes / 8,
+            max(128 * 1024, formatted_shared_bytes / 8),
             {
                 DutyDB.FINANCIAL: 1024 * 1024,
                 DutyDB.OLTP: 2 * mebibyte,
@@ -1324,18 +1474,8 @@ class PGConfigurator:
             if database_size_in_bytes < 1024 * gibibyte
             else 4
         )
-        statistics_duty_base = {
-            DutyDB.FINANCIAL: 500,
-            DutyDB.OLTP: 500,
-            DutyDB.MIXED: 1000,
-            DutyDB.STATISTIC: 2500,
-        }[duty_db]
-        statistics_duty_cap = {
-            DutyDB.FINANCIAL: 1000,
-            DutyDB.OLTP: 2500,
-            DutyDB.MIXED: 5000,
-            DutyDB.STATISTIC: 5000,
-        }[duty_db]
+        statistics_duty_base = workload["statistics_duty_base"]
+        statistics_duty_cap = workload["statistics_duty_cap"]
         default_statistics_target = min(
             statistics_resource_cap,
             statistics_duty_cap,
@@ -1350,7 +1490,8 @@ class PGConfigurator:
             max(500, default_statistics_target),
         )
 
-        jit = "on" if duty_db in {DutyDB.MIXED, DutyDB.STATISTIC} else "off"
+        use_jit = duty_db == DutyDB.STATISTIC or (major_version < 19 and duty_db == DutyDB.MIXED)
+        jit = "on" if use_jit else "off"
         jit_above_cost = 50000 if duty_db == DutyDB.STATISTIC else 100000
         jit_inline_above_cost = 250000 if duty_db == DutyDB.STATISTIC else 500000
         jit_optimize_above_cost = 250000 if duty_db == DutyDB.STATISTIC else 500000
@@ -1389,25 +1530,42 @@ class PGConfigurator:
             max_pred_locks_per_transaction,
             max(64, max_pred_locks_per_transaction // 2),
         )
+        # PG19 fixes the size of the LOCK/PROCLOCK tables. Preserve the old
+        # capacity after applying profile bounds, without doubling predicate locks.
+        if major_version >= 19:
+            max_locks_per_transaction *= 2
+        autovacuum_worker_slots = min(max_autovac_workers, autovacuum_workers + 2)
+
+        def lock_memory_bytes(connections, workers, vacuum, senders, locks, predicates, prepared=0):
+            processes = connections + workers + vacuum + senders
+            if major_version < 19:
+                return locks * processes * 270 + predicates * connections * 64
+            # PG19 sizes both families by MaxBackends (including two special
+            # processes) + max_prepared_transactions. Use padded estimates from
+            # 64-bit pg_shmem_allocations and allow 64 KiB for hash overhead.
+            slots = processes + 2 + prepared
+            return slots * (locks * 416 + predicates * 256) + 64 * 1024
+
         hash_mem_multiplier = 1.5 if duty_db in {DutyDB.FINANCIAL, DutyDB.OLTP} else 2.0
         logical_connection_budget = max(1, replication_slot_budget)
         logical_decoding_work_mem_bytes = min(
             256 * mebibyte,
             max(
-                64 * mebibyte,
+                64 * 1024,
                 total_ram_in_bytes * client_mem_part * 0.25 / logical_connection_budget,
             ),
         )
-        estimated_lock_process_count = (
-            connection_lock_target + worker_process_budget + autovacuum_workers + wal_sender_budget
-        )
-        estimated_lock_memory_bytes = (
-            max_locks_per_transaction * estimated_lock_process_count * 270
-            + max_pred_locks_per_transaction * connection_lock_target * 64
+        estimated_lock_memory_bytes = lock_memory_bytes(
+            connection_lock_target,
+            worker_process_budget,
+            autovacuum_worker_slots if major_version >= 19 else autovacuum_workers,
+            wal_sender_budget,
+            max_locks_per_transaction,
+            max_pred_locks_per_transaction,
         )
         estimated_logical_decoding_memory_bytes = (
             logical_decoding_work_mem_bytes * max(1, effective_logical_subscriptions)
-            if replication_mode == ReplicationMode.LOGICAL and get_major_version(pg_version) >= 13
+            if replication_mode == ReplicationMode.LOGICAL and major_version >= 13
             else 0
         )
         effective_cache_size_bytes = max(
@@ -1419,59 +1577,34 @@ class PGConfigurator:
             - estimated_lock_memory_bytes
             - estimated_logical_decoding_memory_bytes,
         )
-        autovacuum_worker_slots = min(
-            max_autovac_workers,
-            max(autovacuum_workers, autovacuum_workers + 2),
-        )
         io_workers = min(8, max(3, math.ceil(cpu_threads / 8)))
-        lock_timeout = {
-            DutyDB.FINANCIAL: "5s",
-            DutyDB.OLTP: "10s",
-            DutyDB.MIXED: "15s",
-            DutyDB.STATISTIC: "1min",
-        }[duty_db]
-        statement_timeout = {
-            DutyDB.FINANCIAL: "5min",
-            DutyDB.OLTP: "15min",
-            DutyDB.MIXED: "30min",
-            DutyDB.STATISTIC: "4h",
-        }[duty_db]
-        idle_in_transaction_session_timeout = {
-            DutyDB.FINANCIAL: "5min",
-            DutyDB.OLTP: "10min",
-            DutyDB.MIXED: "15min",
-            DutyDB.STATISTIC: "1h",
-        }[duty_db]
-        idle_session_timeout = {
-            DutyDB.FINANCIAL: "4h",
-            DutyDB.OLTP: "6h",
-            DutyDB.MIXED: "8h",
-            DutyDB.STATISTIC: "24h",
-        }[duty_db]
-        transaction_timeout = {
-            DutyDB.FINANCIAL: "30min",
-            DutyDB.OLTP: "1h",
-            DutyDB.MIXED: "2h",
-            DutyDB.STATISTIC: "8h",
-        }[duty_db]
-        tcp_keepalives_idle_seconds = {
-            DutyDB.FINANCIAL: 60,
-            DutyDB.OLTP: 90,
-            DutyDB.MIXED: 120,
-            DutyDB.STATISTIC: 300,
-        }[duty_db]
-        tcp_keepalives_interval_seconds = {
-            DutyDB.FINANCIAL: 10,
-            DutyDB.OLTP: 15,
-            DutyDB.MIXED: 30,
-            DutyDB.STATISTIC: 30,
-        }[duty_db]
-        desired_tcp_keepalives_count = {
-            DutyDB.FINANCIAL: 6,
-            DutyDB.OLTP: 6,
-            DutyDB.MIXED: 4,
-            DutyDB.STATISTIC: 3,
-        }[duty_db]
+        # PG19 can grow a shared pool on demand. Leave launch and idle
+        # thresholds to PostgreSQL until burst timings are known.
+        storage_io_cap = (
+            2 if disk_scores < 25 else 4 if disk_scores < 50 else 8 if disk_scores < 90 else 16
+        )
+        duty_io_cap = workload["duty_io_cap"]
+        io_max_workers = min(cpu_threads, storage_io_cap, duty_io_cap)
+        io_min_workers = 1 if io_max_workers <= 2 else 2
+        # Per vacuum leader. Even if all leaders request workers at once,
+        # leave at least one parallel slot for foreground queries.
+        autovacuum_max_parallel_workers = 0
+        if (
+            disk_scores >= 75
+            and duty_db != DutyDB.FINANCIAL
+            and "profile_1c" not in selected_profiles
+        ):
+            autovacuum_max_parallel_workers = min(
+                2, max(0, parallel_worker_budget - 1) // autovacuum_workers
+            )
+        lock_timeout = workload["lock_timeout"]
+        statement_timeout = workload["statement_timeout"]
+        idle_in_transaction_session_timeout = workload["idle_in_transaction_session_timeout"]
+        idle_session_timeout = workload["idle_session_timeout"]
+        transaction_timeout = workload["transaction_timeout"]
+        tcp_keepalives_idle_seconds = workload["tcp_keepalives_idle_seconds"]
+        tcp_keepalives_interval_seconds = workload["tcp_keepalives_interval_seconds"]
+        desired_tcp_keepalives_count = workload["desired_tcp_keepalives_count"]
         tcp_keepalives_count = desired_tcp_keepalives_count if platform == Platform.LINUX else 0
         network_failure_detection_seconds = (
             tcp_keepalives_idle_seconds + tcp_keepalives_interval_seconds * tcp_keepalives_count
@@ -1491,12 +1624,7 @@ class PGConfigurator:
             if platform == Platform.LINUX
             else "0"
         )
-        replication_network_timeout = {
-            DutyDB.FINANCIAL: "60s",
-            DutyDB.OLTP: "90s",
-            DutyDB.MIXED: "120s",
-            DutyDB.STATISTIC: "300s",
-        }[duty_db]
+        replication_network_timeout = workload["replication_network_timeout"]
         authentication_timeout = "30s"
         deadlock_timeout = "2s" if duty_db == DutyDB.STATISTIC else "1s"
 
@@ -1536,119 +1664,12 @@ class PGConfigurator:
         shared_preload_libraries_value = ",".join(
             extension for extension in EXTENSION_PRELOAD_ORDER if extension in required_extensions
         )
-        auto_explain_log_min_duration = {
-            DutyDB.FINANCIAL: "5s",
-            DutyDB.OLTP: "8s",
-            DutyDB.MIXED: "10s",
-            DutyDB.STATISTIC: "30s",
-        }[duty_db]
-        auto_explain_sample_rate = {
-            DutyDB.FINANCIAL: 0.01,
-            DutyDB.OLTP: 0.015,
-            DutyDB.MIXED: 0.02,
-            DutyDB.STATISTIC: 0.05,
-        }[duty_db]
-        log_transaction_sample_rate = {
-            DutyDB.FINANCIAL: 0.0001,
-            DutyDB.OLTP: 0.00025,
-            DutyDB.MIXED: 0.0005,
-            DutyDB.STATISTIC: 0.001,
-        }[duty_db]
-        log_statement_sample_rate = {
-            DutyDB.FINANCIAL: 0.001,
-            DutyDB.OLTP: 0.0025,
-            DutyDB.MIXED: 0.005,
-            DutyDB.STATISTIC: 0.01,
-        }[duty_db]
+        auto_explain_log_min_duration = workload["auto_explain_log_min_duration"]
+        auto_explain_sample_rate = workload["auto_explain_sample_rate"]
+        log_transaction_sample_rate = workload["log_transaction_sample_rate"]
+        log_statement_sample_rate = workload["log_statement_sample_rate"]
         log_min_duration_statement = auto_explain_log_min_duration
 
-        # Apply profiles to a per-run copy. Bundled rules must remain immutable
-        # because pg_play can calculate several candidate configurations in one process.
-        effective_perf_alg_set = copy.deepcopy(perf_alg_set)
-        for rules in effective_perf_alg_set.values():
-            for rule in rules:
-                rule.setdefault("_source", "base")
-
-        if selected_profiles:
-            for profile in selected_profiles:
-                if profile not in self.conf_profiles:
-                    raise ValueError(f"Profile {profile} not found! See directory 'conf_profiles'")
-
-                profile_spec = self.conf_profiles[profile]
-                if pg_version not in profile_spec["supported_versions"]:
-                    raise ValueError(f"Profile {profile} does not support PostgreSQL {pg_version}")
-
-                profile_alg_set = profile_spec["alg_set"]
-                for version, profile_rules in profile_alg_set.items():
-                    if version not in effective_perf_alg_set:
-                        raise ValueError(
-                            f"Profile {profile} contains unsupported PostgreSQL version {version}"
-                        )
-                    tagged_profile_rules = copy.deepcopy(profile_rules)
-                    for rule in tagged_profile_rules:
-                        rule["_source"] = profile
-                    effective_perf_alg_set[version].extend(tagged_profile_rules)
-
-        d1 = {}
-        # Merge params in versions to avoid duplicates
-        for ver, _params in effective_perf_alg_set.items():
-            d1[ver] = {
-                d["name"]: {k: v for k, v in d.items() if k != "name"}
-                for d in effective_perf_alg_set[ver]
-                if "name" in d
-            }
-
-        d2 = {}
-        for ver, version_rules in effective_perf_alg_set.items():
-            parent = next(
-                (rule["__parent"] for rule in version_rules if "__parent" in rule),
-                None,
-            )
-            d2[ver] = {"__parent": parent} if parent is not None else {}
-
-        perf_alg_set_res = {}
-        for ver, param in d2.items():
-            perf_alg_set_res[ver] = [{k: v for k, v in param.items() if isinstance(v, str)}]
-
-        for ver, param in d1.items():
-            perf_alg_set_res[ver].extend(
-                [{**{"name": k}, **v} for k, v in param.items() if isinstance(v, dict)]
-            )
-
-        prepared_alg_set = PGConfigurator.prepare_alg_set(perf_alg_set_res, "conf_perf")[pg_version]
-
-        if common_conf:
-            prepared_common_alg_set = PGConfigurator.prepare_alg_set(common_alg_set, "conf_common")[
-                pg_version
-            ]
-            for rule in prepared_common_alg_set:
-                rule["_source"] = "common"
-            prepared_alg_set.extend(prepared_common_alg_set)
-            for profile in selected_profiles:
-                profile_common_rules = common_profile_alg_sets.get(profile)
-                if profile_common_rules is None:
-                    continue
-                prepared_profile_common_rules = PGConfigurator.prepare_alg_set(
-                    profile_common_rules,
-                    f"conf_common:{profile}",
-                )[pg_version]
-                for rule in prepared_profile_common_rules:
-                    rule["_source"] = f"common:{profile}"
-                prepared_alg_set.extend(prepared_profile_common_rules)
-
-        if (
-            self.ext_params is not None and len(self.ext_params) > 0
-        ):  # ext_params initialized in unit tests
-            external_rules = copy.deepcopy(self.ext_params)
-            for rule in external_rules:
-                rule["_source"] = "external"
-            prepared_alg_set.extend(external_rules)
-
-        base_parameter_rules = {
-            rule["name"]: rule
-            for rule in PGConfigurator.prepare_alg_set(perf_alg_set, "conf_perf_base")[pg_version]
-            if "name" in rule
-        }
         rule_context = {
             "DiskType": DiskType,
             "DutyDB": DutyDB,
@@ -1662,6 +1683,7 @@ class PGConfigurator:
             "autovacuum_analyze_scale_factor": autovacuum_analyze_scale_factor,
             "autovacuum_vacuum_scale_factor": autovacuum_vacuum_scale_factor,
             "autovacuum_worker_slots": autovacuum_worker_slots,
+            "autovacuum_max_parallel_workers": autovacuum_max_parallel_workers,
             "autovacuum_workers": autovacuum_workers,
             "autovacuum_work_mem_bytes": autovacuum_work_mem_bytes,
             "autovacuum_workers_mem_part": autovacuum_workers_mem_part,
@@ -1688,6 +1710,8 @@ class PGConfigurator:
             "io_combine_limit_bytes": io_combine_limit_bytes,
             "io_max_combine_limit_bytes": io_max_combine_limit_bytes,
             "io_workers": io_workers,
+            "io_min_workers": io_min_workers,
+            "io_max_workers": io_max_workers,
             "jit": jit,
             "jit_above_cost": jit_above_cost,
             "jit_inline_above_cost": jit_inline_above_cost,
@@ -1720,7 +1744,7 @@ class PGConfigurator:
             "min_parallel_table_scan_size": min_parallel_table_scan_size,
             "min_wal_size_bytes": min_wal_size_bytes,
             "page_size": page_size,
-            "parallel_apply_workers": parallel_apply_workers,
+            "parallel_apply_workers": replication.parallel_apply,
             "parallel_maintenance_workers": parallel_maintenance_workers,
             "parallel_setup_cost": parallel_setup_cost,
             "parallel_tuple_cost": parallel_tuple_cost,
@@ -1740,7 +1764,8 @@ class PGConfigurator:
             "shared_preload_libraries_value": shared_preload_libraries_value,
             "profile_1c_statistics_target": profile_1c_statistics_target,
             "profile_backend_statistics_target": profile_backend_statistics_target,
-            "sync_workers_per_subscription": sync_workers_per_subscription,
+            "sync_workers_per_subscription": replication.sync_workers,
+            "replica_outage_tolerance": replica_outage_tolerance,
             "statement_timeout": statement_timeout,
             "synchronous_commit": synchronous_commit,
             "synchronous_standby_names": synchronous_standby_names,
@@ -1817,43 +1842,6 @@ class PGConfigurator:
                 formatted_value = str(raw_value)
             return rule_expression, raw_value, formatted_value
 
-        base_parameter_values = {}
-        if selected_profiles:
-            base_rule_context = rule_context.copy()
-            base_rule_evaluator = RuleEvaluator(
-                base_rule_context,
-                allowed_callables={
-                    PGConfigurator.calc_synchronous_commit,
-                    UnitConverter.size_from,
-                    calc_client_mem_values,
-                    calc_connection_limit,
-                    calc_connection_scale,
-                    calc_cpu_scale,
-                    calc_disk_scale,
-                    calc_system_scores_scale,
-                    float,
-                    int,
-                    max,
-                    min,
-                    round,
-                },
-                allowed_attribute_roots={
-                    DiskType,
-                    DutyDB,
-                    PGConfigurator,
-                    Platform,
-                    ReplicationMode,
-                    UnitConverter,
-                },
-            )
-            for name, base_rule in base_parameter_rules.items():
-                _, raw_value, formatted_value = calculate_rule_value(
-                    base_rule, "base", base_rule_evaluator
-                )
-                base_parameter_values[name] = formatted_value
-                if name.isidentifier():
-                    base_rule_context[name] = raw_value
-
         settings_metadata = self._load_setting_metadata(pg_version)
         config_res = {}
         parameter_details = {}
@@ -1880,16 +1868,6 @@ class PGConfigurator:
                         "parameter": param_name,
                         "from": parameter_details[param_name]["source"],
                         "value_from": parameter_details[param_name]["value"],
-                        "to": source,
-                        "value_to": formatted_value,
-                    }
-                )
-            elif source != "base" and param_name in base_parameter_values:
-                overrides.append(
-                    {
-                        "parameter": param_name,
-                        "from": "base",
-                        "value_from": base_parameter_values[param_name],
                         "to": source,
                         "value_to": formatted_value,
                     }
@@ -1923,6 +1901,15 @@ class PGConfigurator:
                 rule_context[param_name] = raw_value
 
         config_res = dict(sorted(config_res.items()))
+
+        def setting_bytes(name):
+            # External overrides may also use a GUC's native unit without a suffix.
+            value = unquote_postgresql_conf_value(config_res[name]).strip()
+            unit = settings_metadata[name]["unit"]
+            if re.fullmatch(r"[+-]?[0-9]+", value):
+                return int(value) * int(self._numeric_value_in_setting_units(1, unit, "B"))
+            return UnitConverter.size_from(value, UnitConverter.sys_pg)
+
         allowed_extension_prefixes = required_extensions | set(
             normalized_available_extensions or ()
         )
@@ -1937,171 +1924,38 @@ class PGConfigurator:
             },
         )
 
-        if config_res.get("full_page_writes") != "on" or config_res.get("fsync") != "on":
-            raise ValueError("Bundled safety invariant requires fsync=on and full_page_writes=on")
-        if config_res.get("synchronous_commit") == "remote_apply" and not (
-            synchronous_standby_names.strip()
-        ):
-            raise ValueError("synchronous_commit=remote_apply requires synchronous_standby_names")
-        if config_res.get("synchronous_commit") not in {"on", "remote_apply"}:
-            raise ValueError(
-                "Bundled safety invariant requires synchronous_commit=on or remote_apply"
-            )
-        if config_res.get("wal_level") == "minimal" and (pitr_enabled or replication_enabled):
-            raise ValueError("wal_level=minimal conflicts with PITR or replication")
-        if config_res.get("logging_collector") != "on" or "csvlog" not in config_res.get(
-            "log_destination", ""
-        ):
-            raise ValueError("Bundled observability invariant requires CSV logging collector")
-        preloaded_libraries = {
-            library.strip()
-            for library in config_res.get("shared_preload_libraries", "").strip("'").split(",")
-            if library.strip()
-        }
-        if not MANDATORY_COMMON_EXTENSIONS.issubset(preloaded_libraries):
-            raise ValueError(
-                "Bundled observability invariant requires auto_explain and pg_stat_statements"
-            )
-
+        self._validate_durability(
+            config_res, synchronous_standby_names, pitr_enabled, replication_enabled
+        )
+        self._validate_workers(
+            config_res,
+            major_version,
+            effective_replica_count,
+            logical_subscription_count,
+            extension_worker_reserve,
+            replica_outage_tolerance,
+        )
+        self._validate_resource_limits(
+            config_res,
+            major_version,
+            selected_profiles,
+            setting_bytes,
+            settings_metadata,
+            statistics_tiers,
+            checkpoint_timeout_seconds,
+        )
         max_worker_processes = int(config_res["max_worker_processes"])
-        max_parallel_workers = int(
-            config_res.get("max_parallel_workers", config_res["max_parallel_workers_per_gather"])
-        )
-        max_logical_workers = int(config_res.get("max_logical_replication_workers", 0))
-        required_worker_processes = (
-            max_parallel_workers + max_logical_workers + extension_worker_reserve + 2
-        )
-        if max_worker_processes < required_worker_processes:
-            raise ValueError(
-                "max_worker_processes must reserve capacity for parallel, logical, "
-                "extension, and maintenance workers"
-            )
-        if int(config_res.get("max_sync_workers_per_subscription", 0)) > max_logical_workers:
-            raise ValueError("max_sync_workers_per_subscription exceeds logical worker capacity")
-        if (
-            int(config_res.get("max_parallel_apply_workers_per_subscription", 0))
-            > max_logical_workers
-        ):
-            raise ValueError(
-                "max_parallel_apply_workers_per_subscription exceeds logical worker capacity"
-            )
-        if int(config_res["max_parallel_workers_per_gather"]) > max_worker_processes:
-            raise ValueError("max_parallel_workers_per_gather exceeds worker-process capacity")
-        if int(config_res.get("max_parallel_maintenance_workers", 0)) > max_parallel_workers:
-            raise ValueError("max_parallel_maintenance_workers exceeds parallel worker capacity")
-
-        reserved_connection_total = int(config_res["superuser_reserved_connections"]) + int(
-            config_res.get("reserved_connections", 0)
-        )
-        if reserved_connection_total >= int(config_res["max_connections"]):
-            raise ValueError(
-                "superuser_reserved_connections plus reserved_connections must be below "
-                "max_connections"
-            )
-        if UnitConverter.size_from(
-            config_res["effective_cache_size"], system=UnitConverter.sys_pg
-        ) < UnitConverter.size_from(config_res["shared_buffers"], system=UnitConverter.sys_pg):
-            raise ValueError("effective_cache_size must not be below shared_buffers")
-        if UnitConverter.size_from(
-            config_res["min_wal_size"], system=UnitConverter.sys_pg
-        ) > UnitConverter.size_from(config_res["max_wal_size"], system=UnitConverter.sys_pg):
-            raise ValueError("min_wal_size must not exceed max_wal_size")
-        if int(config_res["max_pred_locks_per_transaction"]) > int(
-            config_res["max_locks_per_transaction"]
-        ):
-            raise ValueError(
-                "max_pred_locks_per_transaction must not exceed max_locks_per_transaction"
-            )
-        for predicate_lock_setting in (
-            "max_pred_locks_per_page",
-            "max_pred_locks_per_relation",
-        ):
-            if int(config_res.get(predicate_lock_setting, 0)) > int(
-                config_res["max_pred_locks_per_transaction"]
-            ):
-                raise ValueError(
-                    f"{predicate_lock_setting} must not exceed max_pred_locks_per_transaction"
-                )
-        if int(config_res.get("autovacuum_worker_slots", 0)) and int(
-            config_res["autovacuum_max_workers"]
-        ) > int(config_res["autovacuum_worker_slots"]):
-            raise ValueError("autovacuum_max_workers exceeds autovacuum_worker_slots")
-        if int(config_res["default_statistics_target"]) not in statistics_tiers:
-            raise ValueError("default_statistics_target must use a bounded statistics tier")
-        if "jit" in config_res:
-            if float(config_res["jit_inline_above_cost"]) < float(config_res["jit_above_cost"]):
-                raise ValueError("jit_inline_above_cost must not be below jit_above_cost")
-            if float(config_res["jit_optimize_above_cost"]) < float(config_res["jit_above_cost"]):
-                raise ValueError("jit_optimize_above_cost must not be below jit_above_cost")
-        if "io_max_combine_limit" in config_res and UnitConverter.size_from(
-            config_res["io_combine_limit"], system=UnitConverter.sys_pg
-        ) > UnitConverter.size_from(
-            config_res["io_max_combine_limit"], system=UnitConverter.sys_pg
-        ):
-            raise ValueError("io_combine_limit must not exceed io_max_combine_limit")
-        if (
-            "vacuum_buffer_usage_limit" in config_res
-            and UnitConverter.size_from(
-                config_res["vacuum_buffer_usage_limit"], system=UnitConverter.sys_pg
-            )
-            > UnitConverter.size_from(config_res["shared_buffers"], system=UnitConverter.sys_pg) / 8
-        ):
-            raise ValueError("vacuum_buffer_usage_limit must not exceed shared_buffers / 8")
-        if "profile_1c" in selected_profiles:
-            if int(config_res["max_locks_per_transaction"]) < 512:
-                raise ValueError("profile_1c requires at least 512 locks per transaction")
-            if int(config_res["max_parallel_workers_per_gather"]) != 0:
-                raise ValueError("profile_1c requires parallel query execution to be disabled")
-            if config_res.get("enable_mergejoin") != "off":
-                raise ValueError("profile_1c requires enable_mergejoin=off")
-            if "jit" in config_res and config_res["jit"] != "off":
-                raise ValueError("profile_1c requires jit=off")
-
-        timeout_seconds = {
-            "5s": 5,
-            "10s": 10,
-            "15s": 15,
-            "1min": 60,
-            "5min": 300,
-            "10min": 600,
-            "15min": 900,
-            "30min": 1800,
-            "1h": 3600,
-            "2h": 7200,
-            "4h": 14400,
-            "8h": 28800,
-        }
-        if (
-            timeout_seconds[config_res["lock_timeout"]]
-            >= timeout_seconds[config_res["statement_timeout"]]
-        ):
-            raise ValueError("lock_timeout must be shorter than statement_timeout")
-        if "transaction_timeout" in config_res and timeout_seconds[
-            config_res["transaction_timeout"]
-        ] <= max(
-            timeout_seconds[config_res["statement_timeout"]],
-            timeout_seconds[config_res["idle_in_transaction_session_timeout"]],
-        ):
-            raise ValueError(
-                "transaction_timeout must exceed statement_timeout and "
-                "idle_in_transaction_session_timeout"
-            )
-
         actual_max_connections = int(config_res["max_connections"])
         actual_active_sessions = min(actual_max_connections, max(4, cpu_threads * 2))
-        work_mem_bytes = UnitConverter.size_from(
-            config_res["work_mem"], system=UnitConverter.sys_pg
-        )
-        temp_buffers_bytes = UnitConverter.size_from(
-            config_res["temp_buffers"], system=UnitConverter.sys_pg
-        )
-        maintenance_work_mem_actual = UnitConverter.size_from(
-            config_res["maintenance_work_mem"], system=UnitConverter.sys_pg
-        )
-        autovacuum_work_mem_actual = UnitConverter.size_from(
-            config_res["autovacuum_work_mem"], system=UnitConverter.sys_pg
-        )
-        hash_multiplier_actual = float(config_res.get("hash_mem_multiplier", 1.0))
+        work_mem_bytes = setting_bytes("work_mem")
+        temp_buffers_bytes = setting_bytes("temp_buffers")
+        maintenance_work_mem_actual = setting_bytes("maintenance_work_mem")
+        autovacuum_work_mem_actual = setting_bytes("autovacuum_work_mem")
+        if config_res["autovacuum_work_mem"] == "-1":
+            autovacuum_work_mem_actual = maintenance_work_mem_actual
+        elif autovacuum_work_mem_actual < (64 * 1024 if major_version >= 17 else mebibyte):
+            raise ValueError("autovacuum_work_mem is below the PostgreSQL minimum")
+        hash_multiplier_actual = float(config_res.get("hash_mem_multiplier", hash_mem_multiplier))
         client_memory_envelope = actual_active_sessions * (
             temp_buffers_bytes
             + work_mem_bytes * work_mem_concurrency_factor * hash_multiplier_actual
@@ -2110,26 +1964,35 @@ class PGConfigurator:
             maintenance_work_mem_actual * maint_max_conns
             + autovacuum_work_mem_actual * int(config_res["autovacuum_max_workers"])
         )
+        if setting_bytes("shared_buffers") > shared_buffers_bytes:
+            raise ValueError("shared_buffers exceeds shared_buffers_part budget")
+        if client_memory_envelope > total_ram_in_bytes * client_mem_part:
+            raise ValueError("work_mem and temp_buffers exceed client_mem_part budget")
+        if maintenance_memory_envelope > maintenance_budget_bytes:
+            raise ValueError("maintenance and autovacuum exceed maintenance_mem_part budget")
         logical_decoding_memory_envelope = 0
         if (
             replication_mode == ReplicationMode.LOGICAL
             and "logical_decoding_work_mem" in config_res
         ):
-            logical_decoding_memory_envelope = UnitConverter.size_from(
-                config_res["logical_decoding_work_mem"], system=UnitConverter.sys_pg
-            ) * max(1, effective_logical_subscriptions)
-        lock_process_count = (
-            actual_max_connections
-            + max_worker_processes
-            + int(config_res["autovacuum_max_workers"])
-            + int(config_res["max_wal_senders"])
-        )
-        lock_memory_envelope = (
-            int(config_res["max_locks_per_transaction"]) * lock_process_count * 270
-            + int(config_res["max_pred_locks_per_transaction"]) * actual_max_connections * 64
+            logical_decoding_memory_envelope = setting_bytes("logical_decoding_work_mem") * max(
+                1, effective_logical_subscriptions
+            )
+        lock_memory_envelope = lock_memory_bytes(
+            actual_max_connections,
+            max_worker_processes,
+            int(
+                config_res[
+                    "autovacuum_worker_slots" if major_version >= 19 else "autovacuum_max_workers"
+                ]
+            ),
+            int(config_res["max_wal_senders"]),
+            int(config_res["max_locks_per_transaction"]),
+            int(config_res["max_pred_locks_per_transaction"]),
+            int(config_res.get("max_prepared_transactions", 0)),
         )
         memory_envelope_bytes = (
-            UnitConverter.size_from(config_res["shared_buffers"], system=UnitConverter.sys_pg)
+            setting_bytes("shared_buffers")
             + client_memory_envelope
             + maintenance_memory_envelope
             + logical_decoding_memory_envelope
@@ -2156,7 +2019,6 @@ class PGConfigurator:
             return ", ".join(f"{name}={config_res[name]}" for name in names)
 
         advisories = []
-        major_version = get_major_version(pg_version)
         retention_setting = (
             "wal_keep_size" if "wal_keep_size" in config_res else "wal_keep_segments"
         )
@@ -2176,9 +2038,7 @@ class PGConfigurator:
                 )
             )
 
-        shared_buffers_actual_bytes = UnitConverter.size_from(
-            config_res["shared_buffers"], system=UnitConverter.sys_pg
-        )
+        shared_buffers_actual_bytes = setting_bytes("shared_buffers")
         if shared_buffers_actual_bytes >= 8 * gibibyte:
             huge_pages_text = (
                 f"shared_buffers={config_res['shared_buffers']} is mapped with the default "
@@ -2867,7 +2727,10 @@ class PGConfigurator:
             if worker_setting == "io_workers":
                 scope = f"The {workers} workers serve every backend"
             else:
-                scope = f"The shared worker pool scales up to {workers} workers"
+                scope = (
+                    f"The pool scales from io_min_workers={config_res['io_min_workers']} "
+                    f"to {workers} workers. PostgreSQL sizes io_max_concurrency at startup"
+                )
             advisories.append(
                 advisory(
                     "io_method_worker_assumed",
@@ -2882,6 +2745,21 @@ class PGConfigurator:
                     f"{worker_setting}.",
                     setting="io_method",
                     actual=config_res["io_method"],
+                )
+            )
+
+        if int(config_res.get("autovacuum_max_parallel_workers", 0)):
+            parallel_vacuum = config_res["autovacuum_max_parallel_workers"]
+            advisories.append(
+                advisory(
+                    "parallel_autovacuum_shared_pool",
+                    "info",
+                    f"autovacuum_max_parallel_workers={parallel_vacuum} limits each autovacuum "
+                    "worker during index vacuum and cleanup. These workers share "
+                    f"max_parallel_workers={config_res['max_parallel_workers']} with queries "
+                    "and maintenance. Check pg_stat_progress_vacuum and query latency under load.",
+                    setting="autovacuum_max_parallel_workers",
+                    actual=parallel_vacuum,
                 )
             )
 
@@ -2912,7 +2790,7 @@ class PGConfigurator:
 
         advisories = sort_advisories(advisories)
 
-        self.last_inputs = {
+        inputs = {
             "available_extensions": (
                 sorted(normalized_available_extensions)
                 if normalized_available_extensions is not None
@@ -2945,7 +2823,7 @@ class PGConfigurator:
             "wal_segment_size_bytes": wal_segment_size_in_bytes,
             "work_mem_concurrency_factor": work_mem_concurrency_factor,
         }
-        self.last_extensions = [
+        extensions = [
             {
                 "availability": (
                     "declared_available"
@@ -2964,13 +2842,13 @@ class PGConfigurator:
             for extension in EXTENSION_PRELOAD_ORDER
             if extension in required_extensions
         ]
-        self.last_calculation = {
+        calculation = {
             "active_query_sessions": actual_active_sessions,
             "available_ram_bytes": int(total_ram_in_bytes),
             "autovacuum_worker_budget": autovacuum_workers,
-            "autovacuum_naptime": autovacuum_naptime,
-            "autovacuum_analyze_scale_factor": autovacuum_analyze_scale_factor,
-            "autovacuum_vacuum_scale_factor": autovacuum_vacuum_scale_factor,
+            "autovacuum_naptime": (config_res["autovacuum_naptime"]),
+            "autovacuum_analyze_scale_factor": float(config_res["autovacuum_analyze_scale_factor"]),
+            "autovacuum_vacuum_scale_factor": float(config_res["autovacuum_vacuum_scale_factor"]),
             "checkpoint_timeout_seconds": checkpoint_timeout_seconds,
             "client_memory_envelope_bytes": int(client_memory_envelope),
             "connection_capacity": connection_capacity,
@@ -2979,7 +2857,7 @@ class PGConfigurator:
             "disk_score": round(disk_scores, 4),
             "effective_io_concurrency": effective_io_concurrency,
             "effective_cache_size_bytes": int(effective_cache_size_bytes),
-            "default_statistics_target": default_statistics_target,
+            "default_statistics_target": int(config_res["default_statistics_target"]),
             "statistics_resource_cap": statistics_resource_cap,
             "statistics_size_multiplier": statistics_size_multiplier,
             "profile_1c_statistics_target": profile_1c_statistics_target,
@@ -3008,10 +2886,25 @@ class PGConfigurator:
             "worker_process_budget": worker_process_budget,
             "work_mem_cap_bytes": duty_work_mem_cap_bytes,
         }
-        self.last_parameter_details = dict(sorted(parameter_details.items()))
+        parameters = dict(sorted(parameter_details.items()))
+        result = Configuration(
+            config_res,
+            inputs=inputs,
+            extensions=extensions,
+            calculation=calculation,
+            parameters=parameters,
+            overrides=overrides,
+            advisories=advisories,
+        )
+        # Keep the legacy last_* inspection API separate from the result.
+        self.last_artifact = None
+        self.last_inputs = inputs
+        self.last_extensions = extensions
+        self.last_calculation = calculation
+        self.last_parameter_details = parameters
         self.last_overrides = overrides
         self.last_advisories = advisories
-        return config_res
+        return result
 
     def settings_history(self, list_versions) -> PGConfiguratorResult:
         if len(list_versions) != 2:
@@ -3024,7 +2917,7 @@ class PGConfigurator:
 
         res = PGConfiguratorResult()
         configs = []
-        for v in sorted([ver for ver in list_versions], key=lambda x: get_major_version(x)):
+        for v in list_versions:
             with open(
                 os.path.join(self.current_dir, "pg_settings_history", self.known_versions[v]),
                 encoding="utf-8",
@@ -3101,31 +2994,15 @@ class PGConfigurator:
         return res
 
     def build_artifact(self, config):
-        artifact = {
-            "schema_version": "pg_configurator/v2",
-            "kind": "PostgreSQLConfiguration",
-            "generator": {
-                "name": "pg-configurator",
-                "version": __version__,
-            },
-            "generated_at": datetime.datetime.now(datetime.timezone.utc)
-            .isoformat()
-            .replace("+00:00", "Z"),
-            "inputs": self.last_inputs,
-            "extensions": self.last_extensions,
-            "calculation": self.last_calculation,
-            "parameters": self.last_parameter_details,
-            "overrides": self.last_overrides,
-            "advisories": self.last_advisories,
-            "postgresql_conf": config,
-        }
-        artifact["artifact_hash"] = artifact_hash(artifact)
-        self.last_artifact = artifact
+        if not isinstance(config, Configuration):
+            raise ValueError("build_artifact requires a Configuration returned by make_conf")
+        artifact = config.build_artifact()
+        self.last_artifact = copy.deepcopy(artifact)
         return artifact
 
     @staticmethod
     def get_arg_parser():
-        parser = argparse.ArgumentParser()
+        parser = _ArgumentParser()
         mca = get_default_args(PGConfigurator.make_conf)
 
         parser.add_argument(
@@ -3515,16 +3392,20 @@ def _arguments_from_input_json(parser: argparse.ArgumentParser, arguments: list[
             ),
             action.option_strings[0],
         )
+        if destination == "synchronous_standby_names" and not isinstance(value, str):
+            raise ValueError("input JSON field synchronous_standby_names must be a string")
         if isinstance(action, argparse.BooleanOptionalAction):
             if not isinstance(value, bool):
                 raise ValueError(f"input JSON field {destination} must be boolean")
             generated.append(positive_option if value else "--no-" + positive_option[2:])
         elif isinstance(value, bool):
-            generated.extend([positive_option, "true" if value else "false"])
+            if action.type is not parse_bool:
+                raise ValueError(f"input JSON field {destination} must not be boolean")
+            generated.append(f"{positive_option}={str(value).lower()}")
         elif isinstance(value, (dict, list)):
             raise ValueError(f"input JSON field {destination} must be a scalar value")
         else:
-            generated.extend([positive_option, str(value)])
+            generated.append(f"{positive_option}={value}")
     # Generated arguments precede the original command line so explicitly
     # supplied CLI options retain their familiar last-value-wins behavior.
     return [*generated, *arguments]
@@ -3532,10 +3413,12 @@ def _arguments_from_input_json(parser: argparse.ArgumentParser, arguments: list[
 
 def run_pgc(external_args=None, ext_params=None) -> PGConfiguratorResult:
     parser = PGConfigurator.get_arg_parser()
-    if external_args is None:
-        args = parser.parse_args(_arguments_from_input_json(parser, sys.argv[1:]))
-    elif isinstance(external_args, (list, tuple)):
-        args = parser.parse_args(_arguments_from_input_json(parser, list(external_args)))
+    if external_args is None or isinstance(external_args, (list, tuple)):
+        arguments = sys.argv[1:] if external_args is None else list(external_args)
+        parser.machine = "--machine" in arguments
+        if parser.machine and ("--help" in arguments or "-h" in arguments):
+            raise ValueError("Use --capabilities for machine-readable help")
+        args = parser.parse_args(_arguments_from_input_json(parser, arguments))
     else:
         args = external_args
 
@@ -3546,6 +3429,12 @@ def run_pgc(external_args=None, ext_params=None) -> PGConfiguratorResult:
             file=sys.stderr,
         )
 
+    def emit(output):
+        _write_output(output, args.output_file_name)
+        if args.machine and args.output_file_name:
+            # The orchestrator always reads exactly one envelope from stdout.
+            print(output, end="")
+
     if args.capabilities:
         payload = capabilities()
         if args.machine:
@@ -3555,7 +3444,7 @@ def run_pgc(external_args=None, ext_params=None) -> PGConfiguratorResult:
                 request_id=args.request_id,
                 result=payload,
             )
-        _write_output(json.dumps(payload, indent=2, sort_keys=True) + "\n", args.output_file_name)
+        emit(json.dumps(payload, indent=2, sort_keys=True) + "\n")
         return PGConfiguratorResult(
             result_code=ResultCode.DONE,
             result_data=payload,
@@ -3567,25 +3456,33 @@ def run_pgc(external_args=None, ext_params=None) -> PGConfiguratorResult:
             result_code=ResultCode.DONE,
             result_data={"version": __version__},
         )
-        _write_output(f"pg-configurator {__version__}\n", args.output_file_name)
+        output = f"pg-configurator {__version__}\n"
+        if args.machine:
+            output = (
+                json.dumps(
+                    envelope(
+                        "version",
+                        "succeeded",
+                        request_id=args.request_id,
+                        result=result.result_data,
+                    )
+                )
+                + "\n"
+            )
+        emit(output)
         return result
 
-    if args.settings_history:
-        result = pgc.settings_history(
-            [version.strip() for version in args.settings_history.split(",")]
-        )
-        _write_output(
-            json.dumps(result.artifact, indent=2, sort_keys=True) + "\n",
-            args.output_file_name,
-        )
-        return result
-
-    if args.specific_setting_history:
-        result = pgc.specific_setting_history(args.specific_setting_history)
-        _write_output(
-            json.dumps(result.artifact, indent=2, sort_keys=True) + "\n",
-            args.output_file_name,
-        )
+    if args.settings_history or args.specific_setting_history:
+        if args.settings_history:
+            command = "settings-history"
+            result = pgc.settings_history([v.strip() for v in args.settings_history.split(",")])
+        else:
+            command = "specific-setting-history"
+            result = pgc.specific_setting_history(args.specific_setting_history)
+        payload = result.artifact
+        if args.machine:
+            payload = envelope(command, "succeeded", request_id=args.request_id, result=payload)
+        emit(json.dumps(payload, indent=2, sort_keys=True) + "\n")
         return result
 
     conf = pgc.make_conf(
@@ -3649,7 +3546,7 @@ def run_pgc(external_args=None, ext_params=None) -> PGConfiguratorResult:
             if args.machine
             else validation
         )
-        _write_output(json.dumps(payload, indent=2, sort_keys=True) + "\n", args.output_file_name)
+        emit(json.dumps(payload, indent=2, sort_keys=True) + "\n")
         return PGConfiguratorResult(
             result_code=ResultCode.DONE,
             result_data=validation,
@@ -3694,7 +3591,7 @@ def run_pgc(external_args=None, ext_params=None) -> PGConfiguratorResult:
     else:
         output = json.dumps(_patroni_document(conf), indent=2, sort_keys=True) + "\n"
 
-    _write_output(output, args.output_file_name)
+    emit(output)
     return PGConfiguratorResult(
         result_code=ResultCode.DONE,
         result_data=conf,
@@ -3733,8 +3630,25 @@ def _write_output(output, output_file_name):
     if os.path.isdir(output_file_name):
         raise ValueError("output_file_name points to a directory")
 
-    if os.path.exists(output_file_name):
-        timestamp = datetime.datetime.now().strftime("%Y%m%dT%H%M%S%f")
-        os.rename(output_file_name, f"{output_file_name}.{timestamp}.bak")
-    with open(output_file_name, "w", encoding="utf-8") as file_handle:
-        file_handle.write(output)
+    target = os.path.abspath(output_file_name)
+    directory = os.path.dirname(target)
+    previous = os.stat(target) if os.path.exists(target) else None
+    if previous and not stat.S_ISREG(previous.st_mode):
+        raise ValueError("output_file_name must be a regular file")
+    temporary = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory, delete=False)
+    try:
+        with temporary as handle:
+            handle.write(output)
+            handle.flush()
+            if previous:
+                if hasattr(os, "fchown") and os.geteuid() == 0:
+                    os.fchown(handle.fileno(), previous.st_uid, previous.st_gid)
+                os.chmod(handle.name, stat.S_IMODE(previous.st_mode))
+            os.fsync(handle.fileno())
+        if previous:
+            timestamp = datetime.datetime.now().strftime("%Y%m%dT%H%M%S%f")
+            os.link(target, f"{target}.{timestamp}.bak", follow_symlinks=False)
+        os.replace(temporary.name, target)
+    finally:
+        if os.path.exists(temporary.name):
+            os.unlink(temporary.name)

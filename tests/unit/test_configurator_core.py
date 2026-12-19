@@ -314,8 +314,8 @@ class TestConfiguratorCore(unittest.TestCase):
             int(slow["effective_io_concurrency"]),
             int(fast["effective_io_concurrency"]),
         )
-        self.assertEqual("-1", slow["io_max_concurrency"])
-        self.assertEqual("-1", fast["io_max_concurrency"])
+        self.assertNotIn("io_max_concurrency", slow)
+        self.assertNotIn("io_max_concurrency", fast)
         self.assertLess(
             int(slow["autovacuum_vacuum_cost_limit"]),
             int(fast["autovacuum_vacuum_cost_limit"]),
@@ -379,6 +379,102 @@ class TestConfiguratorCore(unittest.TestCase):
         self.assertNotIn("min_parallel_table_scan_size", pg96)
         self.assertNotIn("min_parallel_relation_size", pg10)
         self.assertEqual("16MB", pg10["min_parallel_table_scan_size"])
+
+    def test_pg19_lock_sizing_and_memory(self):
+        for profile in (None, "profile_1c"):
+            with self.subTest(profile=profile):
+                old = self.make_conf(pg_version="18", conf_profiles=profile)
+                config = self.make_conf(pg_version="19", conf_profiles=profile)
+                self.assertEqual(
+                    2 * int(old["max_locks_per_transaction"]),
+                    int(config["max_locks_per_transaction"]),
+                )
+                self.assertEqual(
+                    old["max_pred_locks_per_transaction"], config["max_pred_locks_per_transaction"]
+                )
+                self.assertEqual("1024" if profile else "256", config["max_locks_per_transaction"])
+                self.assertLess(
+                    UnitConverter.size_from(config["effective_cache_size"], UnitConverter.sys_pg),
+                    UnitConverter.size_from(old["effective_cache_size"], UnitConverter.sys_pg),
+                )
+                if profile is None:
+                    # The four hashes used ~7.8 MB with 48 clients, 5 autovacuum
+                    # slots, 10 workers and 6 senders on a 64-bit PG19 server.
+                    budget = self.configurator.last_calculation["lock_memory_envelope_bytes"]
+                    self.assertGreater(budget, 7_800_000)
+
+    def test_pg19_charges_final_lock_overrides_to_the_memory_limit(self):
+        self.make_conf(cpu="2", ram="2Gi", pg_version="19", conf_profiles="profile_1c")
+        overrides = [{"name": "max_locks_per_transaction", "const": "4000"}]
+        with self.assertRaisesRegex(ValueError, "memory envelope exceeds 90%"):
+            PGConfigurator(self.args, overrides).make_conf(
+                "2", "2Gi", pg_version="19", conf_profiles="profile_1c"
+            )
+
+    def test_pg19_dynamic_io_pool(self):
+        for cpu, score, duty, limits in (
+            ("500m", 100, "mixed", (1, 1)),
+            ("8", 15, "mixed", (1, 2)),
+            ("8", 25, "mixed", (2, 4)),
+            ("8", 50, "mixed", (2, 8)),
+            ("8", 75, "mixed", (2, 8)),
+            ("64", 90, "financial", (2, 4)),
+            ("64", 90, "statistic", (2, 16)),
+        ):
+            with self.subTest(cpu=cpu, score=score, duty=duty):
+                conf = self.make_conf(cpu=cpu, disk_score=score, duty_db=duty, pg_version="19")
+                self.assertNotIn("io_workers", conf)
+                self.assertNotIn("io_max_concurrency", conf)
+                self.assertEqual(limits, (int(conf["io_min_workers"]), int(conf["io_max_workers"])))
+                self.assertEqual(
+                    "reload",
+                    self.configurator.last_parameter_details["io_min_workers"]["apply_mode"],
+                )
+
+    def test_pg19_parallel_autovacuum_shares_the_parallel_pool(self):
+        for opts, expected in (
+            ({}, 1),
+            ({"cpu": "1"}, 0),
+            ({"ram": "2Gi"}, 0),
+            ({"disk_score": 74.9}, 0),
+            ({"duty_db": "financial", "cpu": "64"}, 0),
+            ({"conf_profiles": "profile_1c", "cpu": "64"}, 0),
+            ({"cpu": "32", "ram": "64Gi", "disk_score": 90}, 2),
+        ):
+            with self.subTest(opts=opts):
+                conf = self.make_conf(pg_version="19", **opts)
+                count = int(conf["autovacuum_max_parallel_workers"])
+                self.assertEqual(expected, count)
+                self.assertLessEqual(
+                    count * int(conf["autovacuum_max_workers"]),
+                    max(0, int(conf["max_parallel_workers"]) - 1),
+                )
+
+    def test_pg19_checks_final_worker_limits(self):
+        for name, value in (("io_min_workers", "9"), ("autovacuum_max_parallel_workers", "2")):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, name):
+                PGConfigurator(self.args, [{"name": name, "const": value}]).make_conf(
+                    "8", "16Gi", pg_version="19"
+                )
+
+    def test_pg19_diagnostics_and_compression(self):
+        old = self.make_conf(pg_version="18")
+        self.assertEqual("pglz", old["default_toast_compression"])
+        conf = self.make_conf(pg_version="19")
+        self.assertNotIn("default_toast_compression", conf)
+        self.assertEqual("5s", conf["log_autoanalyze_min_duration"])
+        self.assertEqual("on", conf["auto_explain.log_io"])
+        self.assertEqual("on", conf["auto_explain.log_analyze"])
+        for setting in (
+            "auto_explain.log_io",
+            "log_autoanalyze_min_duration",
+            "io_min_workers",
+            "io_max_workers",
+            "autovacuum_max_parallel_workers",
+        ):
+            self.assertNotIn(setting, old)
+        for setting in ("auto_explain.log_io", "log_autoanalyze_min_duration"):
+            self.assertEqual("common", self.configurator.last_parameter_details[setting]["source"])
 
     def test_jit_policy_is_duty_and_version_aware(self):
         for duty in (DutyDB.FINANCIAL, DutyDB.OLTP):
@@ -460,8 +556,8 @@ class TestConfiguratorCore(unittest.TestCase):
         self.assertEqual(r"'standby''one\\west'", encoded)
         self.assertEqual(raw_value, unquote_postgresql_conf_value(encoded))
         self.assertEqual(
-            encoded,
-            self.make_conf(pg_version="18", synchronous_standby_names=raw_value)[
+            quote_postgresql_conf_value(f'"{raw_value}"'),
+            self.make_conf(pg_version="18", synchronous_standby_names=f'"{raw_value}"')[
                 "synchronous_standby_names"
             ],
         )

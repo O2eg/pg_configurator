@@ -224,17 +224,23 @@ export function argumentsFromInputJson(argv, schema, readJson) {
       option.option_strings.find(
         (item) => item.startsWith('--') && !item.startsWith('--no-'),
       ) ?? option.option_strings[0];
+    if (destination === 'synchronous_standby_names' && typeof value !== 'string') {
+      throw new PyValueError('input JSON field synchronous_standby_names must be a string');
+    }
     if (option.action === 'boolean_optional') {
       if (typeof value !== 'boolean') {
         throw new PyValueError(`input JSON field ${destination} must be boolean`);
       }
       generated.push(value ? positive : `--no-${positive.slice(2)}`);
     } else if (typeof value === 'boolean') {
-      generated.push(positive, value ? 'true' : 'false');
+      if (option.type !== 'parse_bool') {
+        throw new PyValueError('input JSON field ' + destination + ' must not be boolean');
+      }
+      generated.push(positive + '=' + value);
     } else if (typeof value === 'object') {
       throw new PyValueError(`input JSON field ${destination} must be a scalar value`);
     } else {
-      generated.push(positive, String(value));
+      generated.push(positive + '=' + String(value));
     }
   }
   return [...generated, ...argv];

@@ -54,13 +54,13 @@ jobs:
           PGC_REQUIRE_NODE: "1"
         run: pytest -m web
       # The differential suites prove the two implementations agree; this proves
-      # the agreed answer starts a server. One major here, the full matrix stays
+      # the agreed answer starts a server. Cover both I/O models here. The full matrix stays
       # in the on-demand docker-integration job.
-      - name: Boot a JavaScript-generated configuration
+      - name: Check startup, reload, memory and replication on PostgreSQL 18 and 19
         env:
           PG_CONFIGURATOR_DOCKER_INTEGRATION: "1"
-          PG_CONFIGURATOR_DOCKER_VERSIONS: "18"
-        run: pytest -m integration -k "boots and javascript"
+          PG_CONFIGURATOR_DOCKER_VERSIONS: "18,19"
+        run: pytest -m integration tests/integration
 
   # The single-file page: it must build reproducibly and run offline in a real
   # browser. A page that only builds proves nothing.

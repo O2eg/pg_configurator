@@ -183,7 +183,11 @@ common_alg_set = {
     ],
     "17": [{"__parent": "16"}],
     "18": [{"__parent": "17"}],
-    "19": [{"__parent": "18"}],
+    "19": [
+        {"__parent": "18"},
+        {"name": "log_autoanalyze_min_duration", "const": "5s"},
+        {"name": "auto_explain.log_io", "const": "on"},
+    ],
 }
 
 

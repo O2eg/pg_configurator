@@ -1,11 +1,11 @@
 {
   "generator": "tools/export_web_data.py",
-  "package_version": "0.12.0",
+  "package_version": "0.13.0",
   "payload": {
     "counts": {
-      "deprecated_sentinels": 6,
-      "distinct_expressions": 86,
-      "rule_entries": 314
+      "deprecated_sentinels": 7,
+      "distinct_expressions": 90,
+      "rule_entries": 319
     },
     "deprecated_sentinel": "deprecated",
     "enums": {
@@ -125,6 +125,7 @@
         "autovacuum_analyze_scale_factor",
         "autovacuum_cost_delay_ms",
         "autovacuum_cost_limit",
+        "autovacuum_max_parallel_workers",
         "autovacuum_naptime",
         "autovacuum_vacuum_scale_factor",
         "autovacuum_work_mem_bytes",
@@ -154,6 +155,8 @@
         "int",
         "io_combine_limit_bytes",
         "io_max_combine_limit_bytes",
+        "io_max_workers",
+        "io_min_workers",
         "io_workers",
         "jit",
         "jit_above_cost",
@@ -200,6 +203,7 @@
         "profile_1c_statistics_target",
         "profile_backend_statistics_target",
         "random_page_cost",
+        "replica_outage_tolerance",
         "replication_enabled",
         "replication_mode",
         "replication_network_timeout",
@@ -243,23 +247,6 @@
         "t": "IfExp",
         "test": {
           "id": "replication_enabled",
-          "t": "Name"
-        }
-      },
-      "'1d' if replication_slot_budget else '0'": {
-        "body": {
-          "k": "str",
-          "t": "Const",
-          "v": "1d"
-        },
-        "orelse": {
-          "k": "str",
-          "t": "Const",
-          "v": "0"
-        },
-        "t": "IfExp",
-        "test": {
-          "id": "replication_slot_budget",
           "t": "Name"
         }
       },
@@ -418,6 +405,10 @@
       },
       "autovacuum_cost_limit": {
         "id": "autovacuum_cost_limit",
+        "t": "Name"
+      },
+      "autovacuum_max_parallel_workers": {
+        "id": "autovacuum_max_parallel_workers",
         "t": "Name"
       },
       "autovacuum_naptime": {
@@ -611,6 +602,14 @@
         "id": "io_max_combine_limit_bytes",
         "t": "Name"
       },
+      "io_max_workers": {
+        "id": "io_max_workers",
+        "t": "Name"
+      },
+      "io_min_workers": {
+        "id": "io_min_workers",
+        "t": "Name"
+      },
       "io_workers": {
         "id": "io_workers",
         "t": "Name"
@@ -716,6 +715,37 @@
         "keywords": [],
         "t": "Call"
       },
+      "max(10, replication_slot_budget) if logical_worker_budget else 10": {
+        "body": {
+          "args": [
+            {
+              "k": "int",
+              "t": "Const",
+              "v": 10
+            },
+            {
+              "id": "replication_slot_budget",
+              "t": "Name"
+            }
+          ],
+          "func": {
+            "id": "max",
+            "t": "Name"
+          },
+          "keywords": [],
+          "t": "Call"
+        },
+        "orelse": {
+          "k": "int",
+          "t": "Const",
+          "v": 10
+        },
+        "t": "IfExp",
+        "test": {
+          "id": "logical_worker_budget",
+          "t": "Name"
+        }
+      },
       "max(3, min(10, int(connection_lock_target * 0.03)))": {
         "args": [
           {
@@ -768,6 +798,46 @@
         },
         "keywords": [],
         "t": "Call"
+      },
+      "max(86400, replica_outage_tolerance + 3600) if replication_slot_budget else 0": {
+        "body": {
+          "args": [
+            {
+              "k": "int",
+              "t": "Const",
+              "v": 86400
+            },
+            {
+              "left": {
+                "id": "replica_outage_tolerance",
+                "t": "Name"
+              },
+              "op": "Add",
+              "right": {
+                "k": "int",
+                "t": "Const",
+                "v": 3600
+              },
+              "t": "BinOp"
+            }
+          ],
+          "func": {
+            "id": "max",
+            "t": "Name"
+          },
+          "keywords": [],
+          "t": "Call"
+        },
+        "orelse": {
+          "k": "int",
+          "t": "Const",
+          "v": 0
+        },
+        "t": "IfExp",
+        "test": {
+          "id": "replication_slot_budget",
+          "t": "Name"
+        }
       },
       "max_connections_value": {
         "id": "max_connections_value",
@@ -1068,6 +1138,147 @@
       "18",
       "19"
     ],
+    "policy": {
+      "eol_dates": {
+        "10": "2022-11-10",
+        "11": "2023-11-09",
+        "12": "2024-11-21",
+        "13": "2025-11-13",
+        "14": "2026-11-12",
+        "15": "2027-11-11",
+        "16": "2028-11-09",
+        "17": "2029-11-08",
+        "18": "2030-11-14",
+        "19": "2031-11-19",
+        "9.6": "2021-11-11"
+      },
+      "memory_limits": {
+        "client_mem_part": 0.4,
+        "maintenance_mem_part": 0.4,
+        "shared_buffers_part": 0.8
+      },
+      "memory_total_limit": 0.85,
+      "quorum_error": "synchronous_standby_names requires more standbys than the declared topology, candidate names or max_wal_senders allow",
+      "standby_error": "Invalid synchronous_standby_names: expected a list of names or a positive count followed by (names)",
+      "standby_token": "[ \\t\\f\\v]+|\"(?:[^\"]|\"\")*\"|(?:[A-Za-z_]|[^\\x00-\\x7f])(?:[A-Za-z_0-9$]|[^\\x00-\\x7f])*|[0-9]+|[*,()]|.",
+      "support_horizon": "2026-09-03",
+      "worker_error": "logical_subscription_count leaves insufficient worker capacity for apply, synchronization and parallel workers",
+      "worker_limit": 64,
+      "workloads": {
+        "financial": {
+          "auto_explain_log_min_duration": "5s",
+          "auto_explain_sample_rate": 0.01,
+          "autovacuum_analyze_scale_factor": 0.01,
+          "autovacuum_naptime": "30s",
+          "autovacuum_vacuum_scale_factor": 0.02,
+          "checkpoint_timeout": "5min",
+          "desired_tcp_keepalives_count": 6,
+          "duty_io_cap": 4,
+          "duty_work_mem_cap_bytes": 16777216,
+          "idle_in_transaction_session_timeout": "5min",
+          "idle_session_timeout": "4h",
+          "lock_timeout": "5s",
+          "log_statement_sample_rate": 0.001,
+          "log_transaction_sample_rate": 0.0001,
+          "max_standby_streaming_delay": "30s",
+          "min_parallel_index_scan_size": "2MB",
+          "min_parallel_table_scan_size": "32MB",
+          "parallel_setup_cost": 2000,
+          "parallel_tuple_cost": 0.15,
+          "replication_network_timeout": "60s",
+          "statement_timeout": "5min",
+          "statistics_duty_base": 500,
+          "statistics_duty_cap": 1000,
+          "tcp_keepalives_idle_seconds": 60,
+          "tcp_keepalives_interval_seconds": 10,
+          "transaction_timeout": "30min"
+        },
+        "mixed": {
+          "auto_explain_log_min_duration": "10s",
+          "auto_explain_sample_rate": 0.02,
+          "autovacuum_analyze_scale_factor": 0.01,
+          "autovacuum_naptime": "30s",
+          "autovacuum_vacuum_scale_factor": 0.02,
+          "checkpoint_timeout": "15min",
+          "desired_tcp_keepalives_count": 4,
+          "duty_io_cap": 8,
+          "duty_work_mem_cap_bytes": 67108864,
+          "idle_in_transaction_session_timeout": "15min",
+          "idle_session_timeout": "8h",
+          "lock_timeout": "15s",
+          "log_statement_sample_rate": 0.005,
+          "log_transaction_sample_rate": 0.0005,
+          "max_standby_streaming_delay": "60s",
+          "min_parallel_index_scan_size": "512kB",
+          "min_parallel_table_scan_size": "8MB",
+          "parallel_setup_cost": 1000,
+          "parallel_tuple_cost": 0.1,
+          "replication_network_timeout": "120s",
+          "statement_timeout": "30min",
+          "statistics_duty_base": 1000,
+          "statistics_duty_cap": 5000,
+          "tcp_keepalives_idle_seconds": 120,
+          "tcp_keepalives_interval_seconds": 30,
+          "transaction_timeout": "2h"
+        },
+        "oltp": {
+          "auto_explain_log_min_duration": "8s",
+          "auto_explain_sample_rate": 0.015,
+          "autovacuum_analyze_scale_factor": 0.0075,
+          "autovacuum_naptime": "20s",
+          "autovacuum_vacuum_scale_factor": 0.015,
+          "checkpoint_timeout": "10min",
+          "desired_tcp_keepalives_count": 6,
+          "duty_io_cap": 8,
+          "duty_work_mem_cap_bytes": 33554432,
+          "idle_in_transaction_session_timeout": "10min",
+          "idle_session_timeout": "6h",
+          "lock_timeout": "10s",
+          "log_statement_sample_rate": 0.0025,
+          "log_transaction_sample_rate": 0.00025,
+          "max_standby_streaming_delay": "45s",
+          "min_parallel_index_scan_size": "1MB",
+          "min_parallel_table_scan_size": "16MB",
+          "parallel_setup_cost": 1500,
+          "parallel_tuple_cost": 0.12,
+          "replication_network_timeout": "90s",
+          "statement_timeout": "15min",
+          "statistics_duty_base": 500,
+          "statistics_duty_cap": 2500,
+          "tcp_keepalives_idle_seconds": 90,
+          "tcp_keepalives_interval_seconds": 15,
+          "transaction_timeout": "1h"
+        },
+        "statistic": {
+          "auto_explain_log_min_duration": "30s",
+          "auto_explain_sample_rate": 0.05,
+          "autovacuum_analyze_scale_factor": 0.01,
+          "autovacuum_naptime": "30s",
+          "autovacuum_vacuum_scale_factor": 0.02,
+          "checkpoint_timeout": "30min",
+          "desired_tcp_keepalives_count": 3,
+          "duty_io_cap": 16,
+          "duty_work_mem_cap_bytes": 268435456,
+          "idle_in_transaction_session_timeout": "1h",
+          "idle_session_timeout": "24h",
+          "lock_timeout": "1min",
+          "log_statement_sample_rate": 0.01,
+          "log_transaction_sample_rate": 0.001,
+          "max_standby_streaming_delay": "5min",
+          "min_parallel_index_scan_size": "256kB",
+          "min_parallel_table_scan_size": "4MB",
+          "parallel_setup_cost": 500,
+          "parallel_tuple_cost": 0.05,
+          "replication_network_timeout": "300s",
+          "statement_timeout": "4h",
+          "statistics_duty_base": 2500,
+          "statistics_duty_cap": 5000,
+          "tcp_keepalives_idle_seconds": 300,
+          "tcp_keepalives_interval_seconds": 30,
+          "transaction_timeout": "8h"
+        }
+      }
+    },
     "profiles": {
       "ext_perf": {
         "description": "Write-intensive workload overrides that preserve global safety budgets.",
@@ -1275,6 +1486,14 @@
         "19": [
           {
             "__parent": "18"
+          },
+          {
+            "const": "5s",
+            "name": "log_autoanalyze_min_duration"
+          },
+          {
+            "const": "on",
+            "name": "auto_explain.log_io"
           }
         ],
         "9.6": [
@@ -1900,11 +2119,12 @@
             "to_unit": "as_is"
           },
           {
-            "const": "-1",
-            "name": "io_max_concurrency"
+            "alg": "max(10, replication_slot_budget) if logical_worker_budget else 10",
+            "name": "max_active_replication_origins",
+            "to_unit": "as_is"
           },
           {
-            "alg": "'1d' if replication_slot_budget else '0'",
+            "alg": "max(86400, replica_outage_tolerance + 3600) if replication_slot_budget else 0",
             "name": "idle_replication_slot_timeout",
             "to_unit": "as_is"
           }
@@ -1918,8 +2138,22 @@
             "name": "io_workers"
           },
           {
-            "alg": "io_workers",
+            "alg": "deprecated",
+            "name": "default_toast_compression"
+          },
+          {
+            "alg": "io_min_workers",
+            "name": "io_min_workers",
+            "to_unit": "as_is"
+          },
+          {
+            "alg": "io_max_workers",
             "name": "io_max_workers",
+            "to_unit": "as_is"
+          },
+          {
+            "alg": "autovacuum_max_parallel_workers",
+            "name": "autovacuum_max_parallel_workers",
             "to_unit": "as_is"
           }
         ],
@@ -2423,7 +2657,8 @@
             },
             {
               "alg": "calc_connection_limit(1000, min_conns)",
-              "name": "max_connections"
+              "name": "max_connections",
+              "to_unit": "as_is"
             },
             {
               "const": "8000",
@@ -2651,6 +2886,6 @@
       "s"
     ]
   },
-  "payload_digest": "sha256:423a3068362de1bf83c3e644166b85c7bc599ce714639ecb1ac64a797787f071",
+  "payload_digest": "sha256:e5a1daa58c3267e3ed6b6f8b5b739778cc3f56ac67bce7d57634e6227e0a652a",
   "schema_version": "pg_configurator/web-data-v1"
 }

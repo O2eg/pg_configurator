@@ -35,7 +35,14 @@ Standard input for the last two calls is:
 ```
 
 Explicit CLI values override fields from JSON. Unknown fields and invalid
-types are errors. The generated `pg_configurator/v2` artifact has an
+types are errors. Pass an empty string to disable synchronous standby selection.
+Boolean values are rejected for this field. Argument parsing errors and failed
+calculations return a failed envelope with the requested command and request
+ID, exit code 2 and error code `validation_error`. File I/O failures use exit
+code 6 and `execution_error`. Machine mode always writes the envelope to stdout,
+including when `--out` also saves a copy.
+
+The generated `pg_configurator/v2` artifact has an
 `artifact_hash` calculated without volatile generation timestamps. Patroni
 output includes the exact applicable document in `result.document`.
 

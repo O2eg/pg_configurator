@@ -67,28 +67,28 @@ export const FIELD_HELP = {
   synchronous_standby_names:
     'The literal value for synchronous_standby_names — leave it empty for ' +
     'asynchronous replication.\n' +
-    'Naming a standby is what makes durability truthful: with financial duty and ' +
-    'a standby named, synchronous_commit becomes remote_apply. Without a name it ' +
-    'stays on, because remote_apply would promise remote durability that nothing ' +
-    'provides. Requires physical or logical replication.',
+    'Use a list or a positive count with names in parentheses. PG10+ also accepts ' +
+    'ANY and FIRST before the count. Quote names containing punctuation with double quotes. ' +
+    'The quorum must fit your replica and subscriber counts. Financial duty uses ' +
+    'remote_apply when a standby is named.',
 
   replica_count:
     'How many physical replicas will stream from this node.\n' +
     'Sizes max_wal_senders and max_replication_slots together with the logical ' +
-    'subscriptions, plus two spare slots for maintenance. Counted only when ' +
+    'subscriptions, plus at least two spare slots. Counted only when ' +
     'replication is enabled.',
 
   logical_subscription_count:
     'How many logical subscriptions this node will feed.\n' +
-    'Adds replication slots and apply workers, and puts its own ' +
-    'logical_decoding_work_mem into the memory envelope. Requires ' +
-    'replication-mode = logical.',
+    'Reserves slots and workers for apply and synchronization, plus replication origins ' +
+    'on PG18+. The overall worker budget is 64. Requires replication-mode = logical.',
 
   pg_version:
     'The PostgreSQL major version the configuration is for.\n' +
     'It selects which settings exist at all, their allowed ranges, and ' +
     'version-specific behaviour: wal_keep_segments before 13 and wal_keep_size ' +
-    'from 13 on, io_method and io_max_concurrency on 18, and so on. A setting ' +
+    'from 13 on, io_workers on 18, and a dynamic I/O worker pool and parallel ' +
+    'autovacuum on 19. A setting ' +
     'the version does not know is never emitted.',
 
   reserved_ram_percent:
@@ -152,7 +152,8 @@ export const FIELD_HELP = {
     'How long, in seconds, a replica may be absent and still catch up from ' +
     'retained WAL instead of needing a fresh base backup.\n' +
     'Multiplied by peak-wal-rate to get the retention target, which is then ' +
-    'capped at 40% of the WAL disk budget.',
+    'capped at 40% of the WAL disk budget. On PG18+ the idle slot timeout is at least ' +
+    'one day and allows one extra hour for reconnecting.',
 
   wal_disk_budget:
     'Total disk the pg_wal directory may occupy, retained WAL included.\n' +

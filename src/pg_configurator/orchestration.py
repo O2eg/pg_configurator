@@ -11,6 +11,7 @@ import hashlib
 import json
 from typing import Any
 
+from pg_configurator.conf_common import SUPPORTED_PG_MAJORS
 from pg_configurator.version import __version__
 
 CONTRACT_VERSION = "pg_play/component/v2"
@@ -59,29 +60,28 @@ def capabilities() -> dict[str, Any]:
         "component": COMPONENT,
         "component_version": __version__,
         "commands": {
-            "generate": {
+            name: {
                 "mutates_target": False,
                 "machine_output": True,
-                "accepts_input_json": True,
+                "accepts_input_json": name in {"generate", "validate-input"},
                 "accepts_plan_hash": False,
-            },
-            "validate-input": {
-                "mutates_target": False,
-                "machine_output": True,
-                "accepts_plan_hash": False,
-            },
-            "capabilities": {
-                "mutates_target": False,
-                "machine_output": True,
-                "accepts_plan_hash": False,
-            },
+            }
+            for name in (
+                "generate",
+                "validate-input",
+                "capabilities",
+                "version",
+                "settings-history",
+                "specific-setting-history",
+            )
         },
         "artifact_schemas": [
             "pg_configurator/v2",
             "pg_configurator/setting-history-v1",
+            "pg_configurator/settings-history-v1",
         ],
         "output_formats": ["conf", "json", "patroni-json"],
-        "postgresql_majors": ["9.6", *[str(version) for version in range(10, 19)]],
+        "postgresql_majors": list(SUPPORTED_PG_MAJORS),
         "exit_codes": EXIT_CODES,
         "secret_policy": {
             "accepts_secrets": False,

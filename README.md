@@ -248,7 +248,7 @@ machine running the command when their options are omitted.
 | `--version` | `false` | Print the package version and exit. |
 | `--debug` | `false` | Print normalized inputs, rule sources, expressions, raw values, and formatted values to stderr. |
 | `--output-format=conf\|json\|patroni-json` | `conf` | Select plain `postgresql.conf`, the full versioned artifact, or Patroni parameter JSON. |
-| `--out=PATH` | stdout | Write output to a file; diagnostics still go to stderr. An existing file is first preserved as `PATH.<timestamp>.bak`. `--output-file-name` remains a compatibility alias. |
+| `--out=PATH` | stdout | Flush a temporary file in the same directory and atomically replace the destination. Existing content is preserved in `PATH.<timestamp>.bak` using a hard link. `--output-file-name` remains a compatibility alias. |
 
 ### Target and workload
 
@@ -405,7 +405,11 @@ sessions and is divided by
 `--work-mem-concurrency-factor` (default `4.0`) and `hash_mem_multiplier`.
 `temp_buffers` is charged to the same concurrent client budget. The artifact
 records the complete concurrent-memory envelope and generation fails if it
-exceeds 90% of available RAM.
+exceeds 90% of available RAM. On small hosts the generator first reduces
+`temp_buffers` toward 100 pages and then `work_mem` toward 64 KiB. It rejects a
+budget that cannot hold both minima. Buffer counts are rounded down to whole
+pages. The final settings are checked against each budget, including the
+server's native units for numeric overrides.
 
 `maintenance_work_mem` and all possible autovacuum workers share a separate
 maintenance budget. `logical_decoding_work_mem` is capped per configured
@@ -473,17 +477,22 @@ The planner cost model uses the same duty that limits worker counts:
 
 PostgreSQL 9.6 receives `min_parallel_relation_size`; PostgreSQL 10+ receives
 the split table/index thresholds. PostgreSQL 11+ disables JIT for `financial`
-and `oltp`, keeps the upstream 100000/500000 cost boundaries for `mixed`, and
-uses 50000/250000 for `statistic`. `profile_1c` always overrides JIT to `off`.
+and `oltp`. For `mixed`, versions 11–18 enable JIT with 100000/500000 cost
+boundaries. PG19 keeps JIT off for mixed workloads, following the
+[change to the server default](https://www.postgresql.org/docs/19/release-19.html).
+The `statistic` duty enables JIT with 50000/250000 thresholds for analytical
+queries. `profile_1c` always overrides JIT to `off`.
 JIT primarily helps long-running CPU-bound queries and can cost more than it
 saves for short statements; see PostgreSQL's
 [JIT decision guidance](https://www.postgresql.org/docs/18/jit-decision.html).
 
 PostgreSQL 16+ receives `vacuum_buffer_usage_limit`, bounded by one eighth of
 `shared_buffers`: 1/2/8/32 MiB for financial/OLTP/mixed/statistic, with a 2 MiB
-ceiling for 1C. PostgreSQL 17+ receives `io_combine_limit`; PG17 is capped at
-256 KiB. PG18 can use up to 1 MiB on Linux for fast analytical storage, while
-Windows remains capped at 128 KiB. PG18 also receives a matching
+ceiling for 1C. If one eighth falls below 128 KiB, the generator requests
+[the smallest valid nonzero size](https://www.postgresql.org/docs/19/runtime-config-resource.html#GUC-VACUUM-BUFFER-USAGE-LIMIT)
+and PostgreSQL caps the effective size internally. PostgreSQL 17+ receives `io_combine_limit`; PG17 is capped at
+256 KiB. PG18+ can use up to 1 MiB on Linux for fast analytical storage, while
+Windows remains capped at 128 KiB. PG18+ also receives a matching
 `io_max_combine_limit`.
 
 ## Storage model
@@ -498,9 +507,24 @@ pg-configurator ... --disk-score=82
 ```
 
 The score should reflect observed latency, IOPS, RAID/cache behavior, network
-storage, and the complete data/WAL topology. PG18 keeps
-`io_max_concurrency=-1`, allowing PostgreSQL to calculate a safe process-aware
-limit, while `io_workers` scales conservatively with CPU.
+storage, and the complete data/WAL topology. PG18 scales `io_workers` with CPU.
+Both PG18 and PG19 leave automatic `io_max_concurrency` implicit. Remove a
+previously managed `-1` assignment to avoid a spurious pending restart on reload.
+
+PG19 uses a [dynamic I/O worker pool](https://www.postgresql.org/docs/19/runtime-config-resource.html).
+The initial limits are empirical. Measure I/O latency and throughput under the
+target workload before adjusting them.
+
+- `io_max_workers` takes the smallest of the whole CPU count (at least one),
+  the storage ceiling and the duty ceiling. Scores in `[0,25)`, `[25,50)`,
+  `[50,90)` and `[90,100]` allow 2, 4, 8 and 16 workers respectively.
+  The duty ceiling is 4 for financial, 8 for OLTP and mixed, and 16 for
+  `statistic`. Remove the obsolete `io_workers` setting when upgrading to PG19.
+- `io_min_workers` is 1 for pools of up to two, otherwise 2. PostgreSQL
+  controls the launch interval and idle timeout.
+- PG19 also leaves [TOAST compression](https://www.postgresql.org/docs/19/runtime-config-client.html)
+  to the build default, LZ4 when available and PGLZ otherwise. A previous
+  explicit `default_toast_compression` remains in effect until removed.
 
 ## Replication, durability, and WAL
 
@@ -523,7 +547,23 @@ both options are explicitly supplied, contradictory values are rejected.
 for speed implicitly. Financial duty uses `remote_apply` only when
 `--synchronous-standby-names` is provided. The worker-process budget accounts
 for parallel queries, logical replication, extension workers, and non-parallel
-background headroom; parallel maintenance shares the parallel-worker pool.
+background headroom. Parallel maintenance shares the parallel-worker pool.
+
+The [synchronous replication grammar](https://www.postgresql.org/docs/19/runtime-config-replication.html#GUC-SYNCHRONOUS-STANDBY-NAMES)
+accepts a bare list or a positive count followed by a parenthesized list.
+PG10+ also accepts `FIRST` and `ANY` before the count. Double-quote names with
+punctuation and double embedded quotes. A quorum must fit the declared
+physical replicas plus logical subscribers and the sender budget. A named
+list must have enough distinct names, compared case-insensitively. A wildcard
+removes only the name restriction. Check actual connectivity and application
+names before enabling synchronous commits.
+
+Logical replication reserves one leader per subscription and up to four
+additional synchronization workers. PG16+ also reserves up to four parallel
+apply workers. These are shared reserves. The generator rejects a topology
+that cannot fit its 64-process worker budget. PG18+ sizes
+[`max_active_replication_origins`](https://www.postgresql.org/docs/19/logical-replication-config.html)
+for the subscriptions and synchronization reserve, with a floor of ten.
 
 `--pitr-enabled` preserves the WAL level needed by a PITR design. It deliberately
 does not invent an `archive_command` or backup destination: credentials,
@@ -561,16 +601,32 @@ Configure it with `--peak-wal-rate`, `--replica-outage-tolerance`,
 `--wal-disk-budget`, and the actual `--wal-segment-size`. The disk budget must
 be at least 1 GiB and hold at least eight segments. Because the disk-budget cap
 is applied last, an unusually small valid budget can reduce retention below the
-512 MiB preferred floor. PG13+ receives `max_slot_wal_keep_size`, and PG18 also
-receives `idle_replication_slot_timeout`. With replication disabled, retained
-WAL and replication slot/sender budgets are zero.
+512 MiB preferred floor. PG13+ receives `max_slot_wal_keep_size`. PG18+ sets
+[`idle_replication_slot_timeout`](https://www.postgresql.org/docs/18/runtime-config-replication.html#GUC-IDLE-REPLICATION-SLOT-TIMEOUT)
+in seconds to the greater of one day or the tolerated outage plus one hour
+for reconnection. The WAL disk cap still applies independently. Disabling
+replication sets slot timeout, retained WAL and slot/sender budgets to zero.
+
+Checkpoint sizing and its warnings use the interval after profile resolution.
+For example, `profile_1c` selects 15 minutes even with financial duty. At
+4 MiB/s and a 32 GiB WAL budget the two-interval target is 7200 MiB.
 
 Autovacuum table thresholds and scale factors are deliberately conservative
 and independent of host size; OLTP uses a more responsive composition for
 write-heavy tables. Worker count follows CPU and duty; cost limit/delay follow
-the same storage score used by planner and I/O settings. PG18 uses
+the same storage score used by planner and I/O settings. PG18+ uses
 `autovacuum_vacuum_max_threshold`. Table-specific scale factors should be
 applied from observed table sizes and churn rather than from hardware scores.
+
+PG19 can run [index vacuum and cleanup in parallel](https://www.postgresql.org/docs/19/runtime-config-vacuum.html).
+For a storage score of at least 75, each autovacuum worker can request up to
+`min(2, floor(max(0, max_parallel_workers - 1) / autovacuum_max_workers))`
+helpers. This leaves room for at least one foreground worker when the pool is
+nonempty. Queries and manual maintenance can still occupy those slots.
+Financial duty, `profile_1c` and slower storage keep parallel autovacuum off.
+The five prioritization weights retain their server defaults. Review
+`pg_stat_autovacuum_scores` and `pg_stat_progress_vacuum` on the target
+before changing table priorities or concurrency.
 
 ## Locks, timeouts, and parallelism
 
@@ -587,6 +643,17 @@ capacity grow: `max_locks_per_transaction`,
 `max_pred_locks_per_transaction`, `max_pred_locks_per_page`, and
 `max_pred_locks_per_relation`. Their estimated shared-memory use is included in
 the memory envelope rather than treated as free.
+
+PG19 [changed lock table allocation](https://www.postgresql.org/docs/19/release-19.html).
+After applying profile bounds, the generator doubles the ordinary lock count
+and keeps predicate lock counts unchanged. For example, 8 cores and 16 GiB
+of RAM with mixed duty yield `max_locks_per_transaction=256`. The cache
+estimate and the final memory check both budget 416 bytes per ordinary lock
+and 256 bytes per predicate lock for each backend slot, plus 64 KiB of
+overhead. The slot count includes clients, worker processes, autovacuum
+slots, WAL senders, two special processes and any configured prepared
+transactions. These are padded estimates from 64-bit PG19. Check actual
+allocations with `pg_shmem_allocations` on the target build.
 
 Every profile inherits conservative `lock_timeout`, `statement_timeout`, and
 `idle_in_transaction_session_timeout` values. PostgreSQL 14+ also receives
@@ -706,6 +773,7 @@ The generated rules follow actual major-version capabilities:
 | 15 | inherits the PostgreSQL 14 capability set |
 | 16 | `auto_explain.log_parameter_max_length` |
 | 17–18 | inherit the PostgreSQL 16 extension capability set |
+| 19 | `auto_explain.log_io=on` for sampled plans and `log_autoanalyze_min_duration=5s` for the separate autoanalyze log threshold |
 
 For every supported major, contrib GUC presence, type, enum values, bounds, and
 apply context are validated against a snapshot captured after preloading both
@@ -785,9 +853,9 @@ and the current
   disabled to match the session settings used by the 1C platform.
 - `cpu_operator_cost=0.001`, both collapse limits are 20, GEQO remains enabled
   at 12 relations, and statistics use the 1C-specific bounded tier.
-- `max_locks_per_transaction` stays between 512 and 2000;
-  `max_connections` remains constrained by the caller's limit and the complete
-  memory envelope.
+- `max_locks_per_transaction` stays between 512 and 2000 through PG18 and
+  between 1024 and 4000 on PG19. `max_connections` remains constrained by the
+  caller's limit and the complete memory envelope.
 - autovacuum starts from `max(4, ceil(floor(CPU)/4), --min-autovac-workers)`,
   is capped by `--max-autovac-workers`, and wakes every 20 seconds. The maximum
   bound must permit at least four workers.
@@ -847,6 +915,7 @@ Inspect one setting across every bundled version:
 pg-configurator --specific-setting-history=max_parallel_maintenance_workers
 ```
 
+The comparison follows the supplied order, including downgrades.
 Both commands return versioned JSON artifacts and use non-zero exit status for
 invalid input.
 
@@ -867,11 +936,15 @@ from pg_configurator import PGConfigurator
 args = SimpleNamespace(output_file_name="", debug_mode=False)
 configurator = PGConfigurator(args, ext_params=[])
 config = configurator.make_conf("16", "64Gi", pg_version="18")
-artifact = configurator.build_artifact(config)
+artifact = config.build_artifact()
 ```
 
-`PGConfiguratorResult` is an instance-based result object; results and
-advisories are not shared between calls.
+`make_conf()` returns a dict-compatible `Configuration` with its own inputs,
+parameter metadata and diagnostics. Generating another candidate on the same
+configurator leaves this result intact. The compatibility method
+`configurator.build_artifact(config)` accepts the original result. Edited
+settings and detached dictionaries cannot be exported as validated candidates.
+Recalculate with the desired inputs to produce a new artifact.
 
 ## JavaScript build
 
@@ -921,7 +994,9 @@ The self-contained offline page is a separate artifact, built by
 `python3 web/build.py` and published from CI; it is not part of the npm package.
 Its Diff tab compares the calculated settings with a pasted configuration: a
 `postgresql.conf` as it is (comments ignored), or a `pg_settings` export as CSV
-with or without a header row. Values are matched after unit conversion, so
+with or without a header row. Parameter names are case-insensitive, the last
+assignment wins, and octal integer modes such as `0600` match decimal `384`.
+The offline page skips include directives. Values are matched after unit conversion, so
 `8GB`, `8388608kB` and `1048576` pages of `shared_buffers` are one value, and
 only the settings that differ are listed with what applying them costs.
 
@@ -940,8 +1015,9 @@ ruff check .
 ruff format --check .
 ```
 
-Docker integration tests are opt-in and require Docker plus PostgreSQL client
-tools:
+Docker integration tests run startup and reload checks on PG18 and PG19,
+verify memory settings using server units and exercise 17 logical subscriptions.
+Run them locally with Docker and Node installed.
 
 ```bash
 PG_CONFIGURATOR_DOCKER_INTEGRATION=1 pytest -m integration

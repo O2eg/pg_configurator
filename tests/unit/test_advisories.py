@@ -50,6 +50,7 @@ def settings_named(message, candidates):
 class TestAdvisoryShape(unittest.TestCase):
     def test_codes_are_unique_and_severities_are_declared(self):
         for arguments in (
+            {"pg_version": "19"},
             {"pg_version": "18"},
             {"pg_version": "9.6", "platform": "WINDOWS"},
             {"pg_version": "18", "conf_profiles": "profile_1c"},
@@ -67,6 +68,7 @@ class TestAdvisoryShape(unittest.TestCase):
         # The generic guard against describing a draft: whatever an advisory
         # says a setting is, the file has to agree.
         for arguments in (
+            {"pg_version": "19"},
             {"pg_version": "18"},
             {"pg_version": "12"},
             {"pg_version": "18", "conf_profiles": "profile_1c"},
@@ -374,7 +376,9 @@ class TestAdvisoriesForHardwareAndVersionShapes(unittest.TestCase):
             ("9.6", "2 (a, b)", "1 (s1, s2)"),
         ):
             with self.subTest(version=version, names=names):
-                config, configurator = generate(pg_version=version, synchronous_standby_names=names)
+                config, configurator = generate(
+                    pg_version=version, replica_count=2, synchronous_standby_names=names
+                )
                 item = by_code(configurator)["synchronous_standbys_all_required"]
                 self.assertEqual("warning", item["severity"])
                 self.assertEqual(config["synchronous_standby_names"], item["actual"])
@@ -446,11 +450,24 @@ class TestAdvisoriesForHardwareAndVersionShapes(unittest.TestCase):
         self.assertEqual(config["io_method"], item["actual"])
         self.assertIn(f"io_workers={config['io_workers']}", item["message"])
 
+        config, configurator = generate(pg_version="19")
+        item = by_code(configurator)["io_method_worker_assumed"]
+        for setting in ("io_min_workers", "io_max_workers"):
+            self.assertIn(f"{setting}={config[setting]}", item["message"])
+        self.assertNotIn("io_workers=", item["message"])
+        self.assertIn("parallel_autovacuum_shared_pool", by_code(configurator))
+        _, slow = generate(pg_version="19", disk_score=20)
+        self.assertNotIn("parallel_autovacuum_shared_pool", by_code(slow))
+
         for version, duty, expected in (
             ("10", "mixed", False),
             ("11", "mixed", True),
             ("18", "oltp", False),
             ("18", "statistic", True),
+            ("19", "mixed", False),
+            ("19", "oltp", False),
+            ("19", "financial", False),
+            ("19", "statistic", True),
         ):
             with self.subTest(version=version, duty=duty):
                 config, configurator = generate(pg_version=version, duty_db=duty)
@@ -499,7 +516,14 @@ class TestAdvisoriesForHardwareAndVersionShapes(unittest.TestCase):
             generate(cpu="500m", ram="512Mi", pg_version="18")
         self.assertIn("less than min_conns=20: add RAM, lower min_conns", str(caught.exception))
         with self.assertRaises(ValueError) as caught:
-            generate(cpu="96", ram="8Gi", pg_version="18")
+            generate(
+                cpu="96",
+                ram="8Gi",
+                pg_version="19",
+                conf_profiles="profile_1c",
+                replication_mode="logical",
+                logical_subscription_count=17,
+            )
         self.assertIn("exceeds 90% of available RAM: fewer CPU cores", str(caught.exception))
 
 

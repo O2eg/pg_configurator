@@ -22,7 +22,11 @@
  * that, and claiming it here would be unearned.
  */
 
-import { readFileSync, writeFileSync, existsSync, renameSync, statSync } from 'node:fs';
+import {
+  closeSync, existsSync, fchmodSync, fchownSync, fsyncSync, linkSync, openSync, readFileSync,
+  renameSync, statSync, unlinkSync, writeFileSync,
+} from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { cpus, hostname, totalmem } from 'node:os';
@@ -39,7 +43,7 @@ const DATA_DIR = join(HERE, '..', 'data');
 const PROG = 'pg-configurator';
 
 // Exit codes are the reference implementation's.
-const EXIT = { success: 0, validation_error: 2, unsupported: 4 };
+const EXIT = { success: 0, validation_error: 2, unsupported: 4, execution_error: 6 };
 
 const UNSUPPORTED = {
   machine: '--machine',
@@ -136,16 +140,34 @@ function writeOutput(text, outputFileName) {
   if (existsSync(outputFileName) && statSync(outputFileName).isDirectory()) {
     throw new CliError('output_file_name points to a directory');
   }
-  if (existsSync(outputFileName)) {
-    const now = new Date();
-    const pad = (value, width = 2) => String(value).padStart(width, '0');
-    const stamp =
-      `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}T` +
-      `${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}` +
-      `${pad(now.getMilliseconds(), 3)}000`;
-    renameSync(outputFileName, `${outputFileName}.${stamp}.bak`);
+  const previous = existsSync(outputFileName) ? statSync(outputFileName) : null;
+  if (previous && !previous.isFile()) throw new CliError('output_file_name must be a regular file');
+  const temp = join(dirname(outputFileName), '.pg-configurator-' + randomUUID());
+  const fd = openSync(temp, 'wx', 0o600);
+  try {
+    try {
+      writeFileSync(fd, text, 'utf8');
+      if (previous) {
+        if (process.geteuid?.() === 0) fchownSync(fd, previous.uid, previous.gid);
+        fchmodSync(fd, previous.mode & 0o777);
+      }
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    if (previous) {
+      const now = new Date();
+      const pad = (value, width = 2) => String(value).padStart(width, '0');
+      const stamp =
+        `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}T` +
+        `${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}` +
+        `${pad(now.getMilliseconds(), 3)}000`;
+      linkSync(outputFileName, outputFileName + '.' + stamp + '.bak');
+    }
+    renameSync(temp, outputFileName);
+  } finally {
+    if (existsSync(temp)) unlinkSync(temp);
   }
-  writeFileSync(outputFileName, text, 'utf8');
 }
 
 export function run(argv) {
@@ -211,6 +233,10 @@ function main(argv) {
     if (error && (error.name === 'ValueError' || error.name === 'RuleEvaluationError')) {
       process.stderr.write(`${PROG}: error: ${error.message}\n`);
       return EXIT.validation_error;
+    }
+    if (error?.syscall) {
+      process.stderr.write(PROG + ': error: ' + error.message + '\n');
+      return EXIT.execution_error;
     }
     throw error;
   }

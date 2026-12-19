@@ -1381,17 +1381,17 @@
       "value": 0
     },
     {
-      "expected": "1",
+      "expected": "1B",
       "system": "sys_pg",
       "value": 1
     },
     {
-      "expected": "1023",
+      "expected": "1023B",
       "system": "sys_pg",
       "value": 1023
     },
     {
-      "expected": "8192",
+      "expected": "8192B",
       "system": "sys_pg",
       "value": 8192
     },

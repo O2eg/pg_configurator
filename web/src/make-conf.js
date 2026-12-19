@@ -101,14 +101,6 @@ function pyPercent(value) {
   return `${scaled.toFixed(2)}%`;
 }
 
-/** Mirrors PGConfigurator.memory_budget_part_limits and its total. */
-const MEMORY_BUDGET_PART_LIMITS = {
-  shared_buffers_part: 0.8,
-  client_mem_part: 0.4,
-  maintenance_mem_part: 0.4,
-};
-const MEMORY_BUDGET_TOTAL_LIMIT = 0.85;
-
 /** Mirrors configurator.ADVISORY_SEVERITIES and its ordering. */
 const ADVISORY_SEVERITIES = ['warning', 'assumption', 'info'];
 
@@ -162,31 +154,46 @@ export function unquotePostgresqlConfValue(value) {
   return result;
 }
 
-// Mirrors configurator._SYNCHRONOUS_STANDBY_PATTERN: the grammar of
-// synchronous_standby_names, so that both implementations count standbys the
-// same way.
-const SYNCHRONOUS_STANDBY_PATTERN = /^\s*(?:(ANY|FIRST)\s+)?(?:(\d+)\s*)?\(\s*([^()]*?)\s*\)\s*$/i;
+// Token definitions are exported from the Python policy with the versioned rules.
+export function parseSynchronousStandbyNames(text, version, policy) {
+  if (!text) return [null, 1, []];
+  const invalid = () => { throw new PyValueError(policy.standby_error); };
+  let tokens = (text.match(new RegExp(policy.standby_token, 'g')) ?? [])
+    .filter((token) => !/^[ \t\f\v]/.test(token));
+  let method = null;
+  if (tokens.length > 1 && /^(FIRST|ANY)$/i.test(tokens[0])) method = tokens.shift().toUpperCase();
+  let count = 1;
+  if (tokens.length >= 4 && tokens[1] === '(' && tokens.at(-1) === ')' && /^[0-9]+$/.test(tokens[0])) {
+    count = Number(tokens[0]);
+    tokens = tokens.slice(2, -1);
+  } else if (method) invalid();
+  if (count < 1 || count > 2147483647 || tokens.length % 2 === 0) invalid();
+  const names = [];
+  tokens.forEach((token, index) => {
+    if (index % 2) {
+      if (token !== ',') invalid();
+    } else if (token.startsWith('"') && token.length > 2) {
+      names.push(token.slice(1, -1).replaceAll('""', '"'));
+    } else if ((token === '*' || /^[A-Za-z0-9_]|^[^\x00-\x7f]/.test(token)) &&
+      (version === '9.6' || !/^(FIRST|ANY)$/i.test(token))) {
+      names.push(token);
+    } else invalid();
+  });
+  return [method, count, names];
+}
 
-/** Mirrors configurator.parse_synchronous_standby_names. */
-export function parseSynchronousStandbyNames(text) {
-  const match = SYNCHRONOUS_STANDBY_PATTERN.exec(text);
-  let method;
-  let numSync;
-  let namesText;
-  if (match === null) {
-    method = null;
-    numSync = 1;
-    namesText = text;
-  } else {
-    method = match[1] ? match[1].toUpperCase() : null;
-    numSync = match[2] ? Number(match[2]) : 1;
-    namesText = match[3];
-  }
-  const names = namesText
-    .split(',')
-    .filter((name) => name.trim())
-    .map((name) => name.trim().replace(/^"+|"+$/g, ''));
-  return [method, numSync, names];
+function replicationBudget(enabled, logical, replicas, subscriptions, parallel, reserved, major, policy) {
+  const sync = logical ? Math.min(4, subscriptions + 1) : 0;
+  const apply = major >= 16 ? Math.min(4, subscriptions) : 0;
+  const logicalWorkers = logical ? Math.max(2, subscriptions + sync + apply) : 0;
+  const workers = Math.max(8, parallel + logicalWorkers + reserved + 2);
+  if (workers > policy.worker_limit) throw new PyValueError(policy.worker_error);
+  const slots = enabled ? replicas + subscriptions + Math.max(2, sync) : 0;
+  return {
+    sync_workers_per_subscription: sync, parallel_apply_workers: apply,
+    logical_worker_budget: logicalWorkers, worker_process_budget: workers,
+    replication_slot_budget: slots, wal_sender_budget: enabled ? slots + replicas + 2 : 0,
+  };
 }
 
 function sortAdvisories(advisories) {
@@ -200,22 +207,8 @@ function sortAdvisories(advisories) {
     .map(([item]) => item);
 }
 
-/** Mirrors PGConfigurator.postgresql_eol_dates and PGConfigurator.support_horizon. */
-const POSTGRESQL_EOL_DATES = {
-  '9.6': '2021-11-11',
-  10: '2022-11-10',
-  11: '2023-11-09',
-  12: '2024-11-21',
-  13: '2025-11-13',
-  14: '2026-11-12',
-  15: '2027-11-11',
-  16: '2028-11-09',
-  17: '2029-11-08',
-  18: '2030-11-14',
-};
-const SUPPORT_HORIZON = '2026-09-03';
-
-function validateMemoryBudgetParts(values) {
+function validateMemoryBudgetParts(values, policy) {
+  const { memory_limits: MEMORY_BUDGET_PART_LIMITS, memory_total_limit: MEMORY_BUDGET_TOTAL_LIMIT } = policy;
   // Python sums in insertion order starting from 0, and so does this loop, so
   // both sides see the same binary result for the same three decimals.
   let allocated = 0;
@@ -409,11 +402,7 @@ const sortedVersions = (versioned) =>
 /**
  * Port of `PGConfigurator.prepare_alg_set`.
  *
- * Resolves `__parent` inheritance, deprecation and redefinition. The Python
- * original assigns `prepared_tune_alg[ver]` twice in a row; the first
- * assignment is discarded unread by the second, so only the second is ported.
- * Removing it changes nothing: deprecated names are filtered out of the
- * rebuilt list and again out of the inherited entries.
+ * Resolves inheritance, deprecation and redefinition on a per-run copy.
  */
 export function prepareAlgSet(tuneAlg, sourceName) {
   if (tuneAlg === null || typeof tuneAlg !== 'object' || Array.isArray(tuneAlg)) {
@@ -422,20 +411,20 @@ export function prepareAlgSet(tuneAlg, sourceName) {
   const prepared = {};
   for (const version of sortedVersions(tuneAlg)) {
     const versionAlgSet = tuneAlg[version];
-    const deprecated = new Set(
-      versionAlgSet.filter((rule) => rule.alg === DEPRECATED).map((rule) => rule.name),
-    );
-
-    prepared[version] = versionAlgSet
-      .filter((rule) => rule.alg !== DEPRECATED && !('__parent' in rule))
-      .map((rule) => ({ ...rule }));
-
-    const currentNames = new Set(prepared[version].map((rule) => rule.name));
+    const local = new Map();
+    for (const rule of versionAlgSet) {
+      if (!('name' in rule)) continue;
+      if (!local.has(rule.name)) local.set(rule.name, []);
+      const assignments = local.get(rule.name);
+      if (rule.alg === DEPRECATED) assignments.length = 0;
+      else assignments.push({ ...rule });
+    }
+    prepared[version] = [...local.values()].flat();
     const parentMarker = versionAlgSet.find((rule) => '__parent' in rule);
     const fromParent = parentMarker ? (prepared[parentMarker.__parent] ?? []) : [];
 
     for (const rule of fromParent) {
-      if ('name' in rule && !currentNames.has(rule.name) && !deprecated.has(rule.name)) {
+      if ('name' in rule && !local.has(rule.name)) {
         prepared[version].push({ ...rule });
       }
     }
@@ -488,6 +477,46 @@ export function makeConfDefaults() {
   return { ...DEFAULTS };
 }
 
+function resolveRules(rules, pg_version, selected_profiles, common_conf) {
+  // --- rule-set assembly --------------------------------------------------
+  const effective_perf_alg_set = {};
+  for (const [version, ruleList] of Object.entries(rules.rule_sets.perf)) {
+    effective_perf_alg_set[version] = ruleList.map((rule) => ({ _source: 'base', ...rule }));
+  }
+  for (const profile of selected_profiles) {
+    const profileAlgSet = rules.rule_sets.profiles[profile];
+    for (const [version, profileRules] of Object.entries(profileAlgSet)) {
+      if (!(version in effective_perf_alg_set)) {
+        throw new PyValueError(
+          `Profile ${profile} contains unsupported PostgreSQL version ${version}`,
+        );
+      }
+      for (const rule of profileRules) {
+        effective_perf_alg_set[version].push({ ...rule, _source: profile });
+      }
+    }
+  }
+
+  const prepared_alg_set = prepareAlgSet(effective_perf_alg_set, 'conf_perf')[pg_version];
+
+  if (common_conf) {
+    const prepared_common = prepareAlgSet(rules.rule_sets.common, 'conf_common')[pg_version];
+    for (const rule of prepared_common) rule._source = 'common';
+    prepared_alg_set.push(...prepared_common);
+    for (const profile of selected_profiles) {
+      const profileCommon = rules.rule_sets.common_profiles[profile];
+      if (profileCommon === undefined) continue;
+      const preparedProfileCommon = prepareAlgSet(profileCommon, `conf_common:${profile}`)[
+        pg_version
+      ];
+      for (const rule of preparedProfileCommon) rule._source = `common:${profile}`;
+      prepared_alg_set.push(...preparedProfileCommon);
+    }
+  }
+
+  return prepared_alg_set;
+}
+
 export function makeConf(cpuCores, ramValue, options, data) {
   const settings = { ...DEFAULTS, ...options };
   const { rules, pgSettings, enums } = data;
@@ -504,6 +533,7 @@ export function makeConf(cpuCores, ramValue, options, data) {
   if (!rules.known_versions.includes(pg_version)) {
     throw new PyValueError(`Unsupported PostgreSQL version: ${pg_version}`);
   }
+  const major_version = getMajorVersion(pg_version);
 
   const disk_type = coerceEnum(settings.disk_type, DiskType, 'disk_type');
   const duty_db = coerceEnum(settings.duty_db, DutyDB, 'duty_db');
@@ -546,7 +576,7 @@ export function makeConf(cpuCores, ramValue, options, data) {
     throw new PyValueError('synchronous_standby_names requires physical or logical replication');
   }
   const [sync_method, sync_required, sync_candidates] =
-    parseSynchronousStandbyNames(synchronous_standby_names);
+    parseSynchronousStandbyNames(synchronous_standby_names, pg_version, rules.policy);
   if (sync_method !== null && pg_version === '9.6') {
     throw new PyValueError(
       `synchronous_standby_names uses ${sync_method}, which PostgreSQL 10 introduced: ` +
@@ -638,7 +668,7 @@ export function makeConf(cpuCores, ramValue, options, data) {
   const shared_buffers_part = settings.shared_buffers_part;
   const client_mem_part = settings.client_mem_part;
   const maintenance_mem_part = settings.maintenance_mem_part;
-  validateMemoryBudgetParts({ shared_buffers_part, client_mem_part, maintenance_mem_part });
+  validateMemoryBudgetParts({ shared_buffers_part, client_mem_part, maintenance_mem_part }, rules.policy);
 
   const autovacuum_workers_mem_part = settings.autovacuum_workers_mem_part;
   const maintenance_conns_mem_part = settings.maintenance_conns_mem_part;
@@ -779,32 +809,13 @@ export function makeConf(cpuCores, ramValue, options, data) {
     );
   }
 
+  const workload = rules.policy.workloads[duty_db.value];
   const connections_per_cpu = duty_db === DutyDB.OLTP ? 5 : 4;
-  const duty_work_mem_cap_bytes = byDuty(duty_db, DutyDB, {
-    FINANCIAL: 16 * mebibyte,
-    OLTP: 32 * mebibyte,
-    MIXED: 64 * mebibyte,
-    STATISTIC: 256 * mebibyte,
-  });
+  const duty_work_mem_cap_bytes = workload.duty_work_mem_cap_bytes;
   const autovacuum_cpu_divisor = duty_db === DutyDB.OLTP ? 6 : 8;
-  const autovacuum_naptime = byDuty(duty_db, DutyDB, {
-    FINANCIAL: '30s',
-    OLTP: '20s',
-    MIXED: '30s',
-    STATISTIC: '30s',
-  });
-  const autovacuum_vacuum_scale_factor = byDuty(duty_db, DutyDB, {
-    FINANCIAL: 0.02,
-    OLTP: 0.015,
-    MIXED: 0.02,
-    STATISTIC: 0.02,
-  });
-  const autovacuum_analyze_scale_factor = byDuty(duty_db, DutyDB, {
-    FINANCIAL: 0.01,
-    OLTP: 0.0075,
-    MIXED: 0.01,
-    STATISTIC: 0.01,
-  });
+  const autovacuum_naptime = workload.autovacuum_naptime;
+  const autovacuum_vacuum_scale_factor = workload.autovacuum_vacuum_scale_factor;
+  const autovacuum_analyze_scale_factor = workload.autovacuum_analyze_scale_factor;
 
   const maint_max_conns = Math.trunc(
     Math.min(Math.max(min_maint_conns, Math.ceil(cpu_threads / 8)), max_maint_conns),
@@ -835,7 +846,10 @@ export function makeConf(cpuCores, ramValue, options, data) {
     );
   })();
 
-  const shared_buffers_bytes = total_ram_in_bytes * shared_buffers_part;
+  const shared_buffers_bytes = Math.floor(total_ram_in_bytes * shared_buffers_part / PAGE_SIZE) * PAGE_SIZE;
+  if (shared_buffers_bytes < 16 * PAGE_SIZE) {
+    throw new PyValueError('shared_buffers_part cannot fit the minimum 16 shared_buffers pages');
+  }
   const maintenance_budget_bytes = total_ram_in_bytes * maintenance_mem_part;
   const maintenance_work_mem_bytes = pyMin(
     pyFloat((maintenance_budget_bytes * maintenance_conns_mem_part) / maint_max_conns),
@@ -860,6 +874,11 @@ export function makeConf(cpuCores, ramValue, options, data) {
     pyInt(1024 * mebibyte),
   );
 
+  if (Math.min(numberOf(maintenance_work_mem_bytes), numberOf(autovacuum_work_mem_bytes))
+      < (major_version >= 17 ? 64 * 1024 : mebibyte)) {
+    throw new PyValueError('maintenance_mem_part cannot fit minimum maintenance_work_mem and autovacuum_work_mem');
+  }
+
   let parallel_worker_budget;
   if (cpu_threads < 2 || total_ram_in_bytes < 2 * gibibyte) {
     parallel_worker_budget = 0;
@@ -877,15 +896,20 @@ export function makeConf(cpuCores, ramValue, options, data) {
     );
     parallel_worker_budget = Math.min(32, cpu_parallel_worker_budget, ram_parallel_worker_budget);
   }
-  const logical_worker_budget =
-    replication_mode === ReplicationMode.LOGICAL
-      ? Math.min(16, Math.max(2, logical_subscription_count * 2 + 2))
-      : 0;
   const extension_worker_reserve = common_conf || conf_profiles ? 4 : 2;
-  const worker_process_budget = Math.min(
-    64,
-    Math.max(8, parallel_worker_budget + logical_worker_budget + extension_worker_reserve + 2),
-  );
+  const effective_replica_count = replication_enabled ? replica_count : 0;
+  const effective_logical_subscriptions = logical_subscription_count;
+  const {
+    logical_worker_budget, worker_process_budget, sync_workers_per_subscription,
+    parallel_apply_workers, replication_slot_budget, wal_sender_budget,
+  } = replicationBudget(replication_enabled, replication_mode === ReplicationMode.LOGICAL,
+    effective_replica_count, logical_subscription_count, parallel_worker_budget,
+    extension_worker_reserve, major_version, rules.policy);
+  const named = sync_candidates.includes('*') ? Infinity
+    : new Set(sync_candidates.map((name) => name.toLowerCase())).size;
+  if (sync_candidates.length && sync_required > Math.min(
+    named, effective_replica_count + logical_subscription_count, wal_sender_budget,
+  )) throw new PyValueError(rules.policy.quorum_error);
   const parallel_workers_per_gather = Math.min(
     parallel_worker_budget,
     byDuty(duty_db, DutyDB, { FINANCIAL: 2, OLTP: 2, MIXED: 4, STATISTIC: 8 }),
@@ -894,44 +918,10 @@ export function makeConf(cpuCores, ramValue, options, data) {
     parallel_worker_budget,
     byDuty(duty_db, DutyDB, { FINANCIAL: 2, OLTP: 2, MIXED: 4, STATISTIC: 8 }),
   );
-  const parallel_setup_cost = byDuty(duty_db, DutyDB, {
-    FINANCIAL: 2000,
-    OLTP: 1500,
-    MIXED: 1000,
-    STATISTIC: 500,
-  });
-  const parallel_tuple_cost = byDuty(duty_db, DutyDB, {
-    FINANCIAL: 0.15,
-    OLTP: 0.12,
-    MIXED: 0.1,
-    STATISTIC: 0.05,
-  });
-  const min_parallel_table_scan_size = byDuty(duty_db, DutyDB, {
-    FINANCIAL: '32MB',
-    OLTP: '16MB',
-    MIXED: '8MB',
-    STATISTIC: '4MB',
-  });
-  const min_parallel_index_scan_size = byDuty(duty_db, DutyDB, {
-    FINANCIAL: '2MB',
-    OLTP: '1MB',
-    MIXED: '512kB',
-    STATISTIC: '256kB',
-  });
-  const sync_workers_per_subscription = logical_worker_budget
-    ? Math.min(4, Math.max(1, Math.floor(logical_worker_budget / 2)))
-    : 0;
-  const parallel_apply_workers = Math.min(4, Math.max(0, logical_worker_budget - 2));
-
-  const effective_replica_count = replication_enabled ? replica_count : 0;
-  const effective_logical_subscriptions =
-    replication_mode === ReplicationMode.LOGICAL ? logical_subscription_count : 0;
-  const replication_slot_budget = replication_enabled
-    ? effective_replica_count + effective_logical_subscriptions + 2
-    : 0;
-  const wal_sender_budget = replication_enabled
-    ? replication_slot_budget + effective_replica_count + 2
-    : 0;
+  const parallel_setup_cost = workload.parallel_setup_cost;
+  const parallel_tuple_cost = workload.parallel_tuple_cost;
+  const min_parallel_table_scan_size = workload.min_parallel_table_scan_size;
+  const min_parallel_index_scan_size = workload.min_parallel_index_scan_size;
   const wal_level =
     replication_mode === ReplicationMode.LOGICAL
       ? 'logical'
@@ -940,20 +930,13 @@ export function makeConf(cpuCores, ramValue, options, data) {
         : 'minimal';
   const synchronous_commit =
     duty_db === DutyDB.FINANCIAL && synchronous_standby_names.trim() ? 'remote_apply' : 'on';
-  const max_standby_streaming_delay = byDuty(duty_db, DutyDB, {
-    FINANCIAL: '30s',
-    OLTP: '45s',
-    MIXED: '60s',
-    STATISTIC: '5min',
-  });
+  const max_standby_streaming_delay = workload.max_standby_streaming_delay;
 
-  const checkpoint_timeout_seconds = byDuty(duty_db, DutyDB, {
-    FINANCIAL: 300,
-    OLTP: 600,
-    MIXED: 900,
-    STATISTIC: 1800,
-  });
-  const checkpoint_timeout = `${Math.floor(checkpoint_timeout_seconds / 60)}min`;
+  const prepared_alg_set = resolveRules(rules, pg_version, selected_profiles, common_conf);
+  const checkpoint_timeout = workload.checkpoint_timeout;
+  const checkpointRule = prepared_alg_set.findLast((rule) => rule.name === 'checkpoint_timeout');
+  const duration = /^(\d+)([a-z]+)?$/.exec(checkpointRule.const ?? checkpoint_timeout);
+  const checkpoint_timeout_seconds = numericValueInSettingUnits(Number(duration[1]), duration[2] ?? 's', 's');
   const max_wal_size_bytes = pyMin(
     pyMax(
       pyInt(peak_wal_rate_in_bytes * checkpoint_timeout_seconds * 2),
@@ -995,7 +978,7 @@ export function makeConf(cpuCores, ramValue, options, data) {
   );
   // See Python: before 18 these are posix_fadvise hints, which Windows lacks.
   const io_prefetch_available =
-    platform !== Platform.WINDOWS || getMajorVersion(pg_version) >= 18;
+    platform !== Platform.WINDOWS || major_version >= 18;
   if (!io_prefetch_available) {
     effective_io_concurrency = 0;
     maintenance_io_concurrency = 0;
@@ -1013,13 +996,14 @@ export function makeConf(cpuCores, ramValue, options, data) {
       STATISTIC: disk_scores >= 75 ? 1024 * 1024 : 512 * 1024,
     });
   }
-  if (getMajorVersion(pg_version) === 17) {
+  if (major_version === 17) {
     io_combine_limit_bytes = Math.min(io_combine_limit_bytes, 256 * 1024);
   }
   const io_max_combine_limit_bytes = io_combine_limit_bytes;
 
+  const formattedSharedBytes = numberOf(sizeFrom(sizeTo(shared_buffers_bytes, SYS_PG), SYS_PG));
   let vacuum_buffer_usage_limit_bytes = pyMin(
-    pyFloat(shared_buffers_bytes / 8),
+    pyMax(pyInt(128 * 1024), pyFloat(formattedSharedBytes / 8)),
     pyInt(
       byDuty(duty_db, DutyDB, {
         FINANCIAL: 1024 * 1024,
@@ -1055,18 +1039,8 @@ export function makeConf(cpuCores, ramValue, options, data) {
         : database_size_in_bytes < 1024 * gibibyte
           ? 2
           : 4;
-  const statistics_duty_base = byDuty(duty_db, DutyDB, {
-    FINANCIAL: 500,
-    OLTP: 500,
-    MIXED: 1000,
-    STATISTIC: 2500,
-  });
-  const statistics_duty_cap = byDuty(duty_db, DutyDB, {
-    FINANCIAL: 1000,
-    OLTP: 2500,
-    MIXED: 5000,
-    STATISTIC: 5000,
-  });
+  const statistics_duty_base = workload.statistics_duty_base;
+  const statistics_duty_cap = workload.statistics_duty_cap;
   const default_statistics_target = Math.min(
     statistics_resource_cap,
     statistics_duty_cap,
@@ -1081,7 +1055,8 @@ export function makeConf(cpuCores, ramValue, options, data) {
     Math.max(500, default_statistics_target),
   );
 
-  const jit = duty_db === DutyDB.MIXED || duty_db === DutyDB.STATISTIC ? 'on' : 'off';
+  const use_jit = duty_db === DutyDB.STATISTIC || (major_version < 19 && duty_db === DutyDB.MIXED);
+  const jit = use_jit ? 'on' : 'off';
   const jit_above_cost = duty_db === DutyDB.STATISTIC ? 50000 : 100000;
   const jit_inline_above_cost = duty_db === DutyDB.STATISTIC ? 250000 : 500000;
   const jit_optimize_above_cost = duty_db === DutyDB.STATISTIC ? 250000 : 500000;
@@ -1134,23 +1109,34 @@ export function makeConf(cpuCores, ramValue, options, data) {
     max_pred_locks_per_transaction,
     Math.max(64, Math.floor(max_pred_locks_per_transaction / 2)),
   );
+  // Only the ordinary lock tables need the PG19 capacity adjustment.
+  if (major_version >= 19) max_locks_per_transaction *= 2;
+  const autovacuum_worker_slots = Math.min(max_autovac_workers, autovacuum_workers + 2);
+  function lockMemoryBytes(connections, workers, vacuum, senders, locks, predicates, prepared = 0) {
+    const processes = connections + workers + vacuum + senders;
+    if (major_version < 19) return locks * processes * 270 + predicates * connections * 64;
+    return (processes + 2 + prepared) * (locks * 416 + predicates * 256) + 64 * 1024;
+  }
   const hash_mem_multiplier =
     duty_db === DutyDB.FINANCIAL || duty_db === DutyDB.OLTP ? 1.5 : 2.0;
   const logical_connection_budget = Math.max(1, replication_slot_budget);
   const logical_decoding_work_mem_bytes = pyMin(
     pyInt(256 * mebibyte),
     pyMax(
-      pyInt(64 * mebibyte),
+      pyInt(64 * 1024),
       pyFloat((total_ram_in_bytes * client_mem_part * 0.25) / logical_connection_budget),
     ),
   );
-  const estimated_lock_process_count =
-    connection_lock_target + worker_process_budget + autovacuum_workers + wal_sender_budget;
-  const estimated_lock_memory_bytes =
-    max_locks_per_transaction * estimated_lock_process_count * 270 +
-    max_pred_locks_per_transaction * connection_lock_target * 64;
+  const estimated_lock_memory_bytes = lockMemoryBytes(
+    connection_lock_target,
+    worker_process_budget,
+    major_version >= 19 ? autovacuum_worker_slots : autovacuum_workers,
+    wal_sender_budget,
+    max_locks_per_transaction,
+    max_pred_locks_per_transaction,
+  );
   const estimated_logical_decoding_memory_bytes =
-    replication_mode === ReplicationMode.LOGICAL && getMajorVersion(pg_version) >= 13
+    replication_mode === ReplicationMode.LOGICAL && major_version >= 13
       ? numberOf(logical_decoding_work_mem_bytes) * Math.max(1, effective_logical_subscriptions)
       : 0;
   const effective_cache_size_bytes = Math.max(
@@ -1162,59 +1148,25 @@ export function makeConf(cpuCores, ramValue, options, data) {
       estimated_lock_memory_bytes -
       estimated_logical_decoding_memory_bytes,
   );
-  const autovacuum_worker_slots = Math.min(
-    max_autovac_workers,
-    Math.max(autovacuum_workers, autovacuum_workers + 2),
-  );
   const io_workers = Math.min(8, Math.max(3, Math.ceil(cpu_threads / 8)));
-  const lock_timeout = byDuty(duty_db, DutyDB, {
-    FINANCIAL: '5s',
-    OLTP: '10s',
-    MIXED: '15s',
-    STATISTIC: '1min',
-  });
-  const statement_timeout = byDuty(duty_db, DutyDB, {
-    FINANCIAL: '5min',
-    OLTP: '15min',
-    MIXED: '30min',
-    STATISTIC: '4h',
-  });
-  const idle_in_transaction_session_timeout = byDuty(duty_db, DutyDB, {
-    FINANCIAL: '5min',
-    OLTP: '10min',
-    MIXED: '15min',
-    STATISTIC: '1h',
-  });
-  const idle_session_timeout = byDuty(duty_db, DutyDB, {
-    FINANCIAL: '4h',
-    OLTP: '6h',
-    MIXED: '8h',
-    STATISTIC: '24h',
-  });
-  const transaction_timeout = byDuty(duty_db, DutyDB, {
-    FINANCIAL: '30min',
-    OLTP: '1h',
-    MIXED: '2h',
-    STATISTIC: '8h',
-  });
-  const tcp_keepalives_idle_seconds = byDuty(duty_db, DutyDB, {
-    FINANCIAL: 60,
-    OLTP: 90,
-    MIXED: 120,
-    STATISTIC: 300,
-  });
-  const tcp_keepalives_interval_seconds = byDuty(duty_db, DutyDB, {
-    FINANCIAL: 10,
-    OLTP: 15,
-    MIXED: 30,
-    STATISTIC: 30,
-  });
-  const desired_tcp_keepalives_count = byDuty(duty_db, DutyDB, {
-    FINANCIAL: 6,
-    OLTP: 6,
-    MIXED: 4,
-    STATISTIC: 3,
-  });
+  const storage_io_cap = disk_scores < 25 ? 2 : disk_scores < 50 ? 4 : disk_scores < 90 ? 8 : 16;
+  const duty_io_cap = workload.duty_io_cap;
+  const io_max_workers = Math.min(cpu_threads, storage_io_cap, duty_io_cap);
+  const io_min_workers = io_max_workers <= 2 ? 1 : 2;
+  let autovacuum_max_parallel_workers = 0;
+  if (disk_scores >= 75 && duty_db !== DutyDB.FINANCIAL && !selected_profiles.includes('profile_1c')) {
+    autovacuum_max_parallel_workers = Math.min(
+      2, Math.floor(Math.max(0, parallel_worker_budget - 1) / autovacuum_workers),
+    );
+  }
+  const lock_timeout = workload.lock_timeout;
+  const statement_timeout = workload.statement_timeout;
+  const idle_in_transaction_session_timeout = workload.idle_in_transaction_session_timeout;
+  const idle_session_timeout = workload.idle_session_timeout;
+  const transaction_timeout = workload.transaction_timeout;
+  const tcp_keepalives_idle_seconds = workload.tcp_keepalives_idle_seconds;
+  const tcp_keepalives_interval_seconds = workload.tcp_keepalives_interval_seconds;
+  const desired_tcp_keepalives_count = workload.desired_tcp_keepalives_count;
   const tcp_keepalives_count = platform === Platform.LINUX ? desired_tcp_keepalives_count : 0;
   const network_failure_detection_seconds = tcp_keepalives_count
     ? tcp_keepalives_idle_seconds + tcp_keepalives_interval_seconds * tcp_keepalives_count
@@ -1225,12 +1177,7 @@ export function makeConf(cpuCores, ramValue, options, data) {
     platform === Platform.LINUX
       ? byDuty(duty_db, DutyDB, { FINANCIAL: '5s', OLTP: '10s', MIXED: '10s', STATISTIC: '30s' })
       : '0';
-  const replication_network_timeout = byDuty(duty_db, DutyDB, {
-    FINANCIAL: '60s',
-    OLTP: '90s',
-    MIXED: '120s',
-    STATISTIC: '300s',
-  });
+  const replication_network_timeout = workload.replication_network_timeout;
   const authentication_timeout = '30s';
   const deadlock_timeout = duty_db === DutyDB.STATISTIC ? '2s' : '1s';
 
@@ -1279,88 +1226,11 @@ export function makeConf(cpuCores, ramValue, options, data) {
   const shared_preload_libraries_value = rules.extensions.preload_order
     .filter((extension) => required_extensions.has(extension))
     .join(',');
-  const auto_explain_log_min_duration = byDuty(duty_db, DutyDB, {
-    FINANCIAL: '5s',
-    OLTP: '8s',
-    MIXED: '10s',
-    STATISTIC: '30s',
-  });
-  const auto_explain_sample_rate = byDuty(duty_db, DutyDB, {
-    FINANCIAL: 0.01,
-    OLTP: 0.015,
-    MIXED: 0.02,
-    STATISTIC: 0.05,
-  });
-  const log_transaction_sample_rate = byDuty(duty_db, DutyDB, {
-    FINANCIAL: 0.0001,
-    OLTP: 0.00025,
-    MIXED: 0.0005,
-    STATISTIC: 0.001,
-  });
-  const log_statement_sample_rate = byDuty(duty_db, DutyDB, {
-    FINANCIAL: 0.001,
-    OLTP: 0.0025,
-    MIXED: 0.005,
-    STATISTIC: 0.01,
-  });
+  const auto_explain_log_min_duration = workload.auto_explain_log_min_duration;
+  const auto_explain_sample_rate = workload.auto_explain_sample_rate;
+  const log_transaction_sample_rate = workload.log_transaction_sample_rate;
+  const log_statement_sample_rate = workload.log_statement_sample_rate;
   const log_min_duration_statement = auto_explain_log_min_duration;
-
-  // --- rule-set assembly --------------------------------------------------
-  const effective_perf_alg_set = {};
-  for (const [version, ruleList] of Object.entries(rules.rule_sets.perf)) {
-    effective_perf_alg_set[version] = ruleList.map((rule) => ({ _source: 'base', ...rule }));
-  }
-  for (const profile of selected_profiles) {
-    const profileAlgSet = rules.rule_sets.profiles[profile];
-    for (const [version, profileRules] of Object.entries(profileAlgSet)) {
-      if (!(version in effective_perf_alg_set)) {
-        throw new PyValueError(
-          `Profile ${profile} contains unsupported PostgreSQL version ${version}`,
-        );
-      }
-      for (const rule of profileRules) {
-        effective_perf_alg_set[version].push({ ...rule, _source: profile });
-      }
-    }
-  }
-
-  const perf_alg_set_res = {};
-  for (const version of sortedVersions(effective_perf_alg_set)) {
-    const merged = new Map();
-    for (const rule of effective_perf_alg_set[version]) {
-      if (!('name' in rule)) continue;
-      const { name, ...rest } = rule;
-      merged.set(name, rest);
-    }
-    const parent = effective_perf_alg_set[version].find((rule) => '__parent' in rule);
-    perf_alg_set_res[version] = parent ? [{ __parent: parent.__parent }] : [{}];
-    for (const [name, rest] of merged) {
-      perf_alg_set_res[version].push({ name, ...rest });
-    }
-  }
-
-  const prepared_alg_set = prepareAlgSet(perf_alg_set_res, 'conf_perf')[pg_version];
-
-  if (common_conf) {
-    const prepared_common = prepareAlgSet(rules.rule_sets.common, 'conf_common')[pg_version];
-    for (const rule of prepared_common) rule._source = 'common';
-    prepared_alg_set.push(...prepared_common);
-    for (const profile of selected_profiles) {
-      const profileCommon = rules.rule_sets.common_profiles[profile];
-      if (profileCommon === undefined) continue;
-      const preparedProfileCommon = prepareAlgSet(profileCommon, `conf_common:${profile}`)[
-        pg_version
-      ];
-      for (const rule of preparedProfileCommon) rule._source = `common:${profile}`;
-      prepared_alg_set.push(...preparedProfileCommon);
-    }
-  }
-
-  const base_parameter_rules = new Map(
-    prepareAlgSet(rules.rule_sets.perf, 'conf_perf_base')
-      [pg_version].filter((rule) => 'name' in rule)
-      .map((rule) => [rule.name, rule]),
-  );
 
   // --- rule context -------------------------------------------------------
   const closureEnvironment = {
@@ -1389,6 +1259,7 @@ export function makeConf(cpuCores, ramValue, options, data) {
     autovacuum_analyze_scale_factor: pyFloat(autovacuum_analyze_scale_factor),
     autovacuum_vacuum_scale_factor: pyFloat(autovacuum_vacuum_scale_factor),
     autovacuum_worker_slots: pyInt(autovacuum_worker_slots),
+    autovacuum_max_parallel_workers: pyInt(autovacuum_max_parallel_workers),
     autovacuum_workers: pyInt(autovacuum_workers),
     autovacuum_work_mem_bytes,
     autovacuum_workers_mem_part: pyFloat(autovacuum_workers_mem_part),
@@ -1407,6 +1278,8 @@ export function makeConf(cpuCores, ramValue, options, data) {
     io_combine_limit_bytes: pyInt(io_combine_limit_bytes),
     io_max_combine_limit_bytes: pyInt(io_max_combine_limit_bytes),
     io_workers: pyInt(io_workers),
+    io_min_workers: pyInt(io_min_workers),
+    io_max_workers: pyInt(io_max_workers),
     jit,
     jit_above_cost: pyInt(jit_above_cost),
     jit_inline_above_cost: pyInt(jit_inline_above_cost),
@@ -1453,6 +1326,7 @@ export function makeConf(cpuCores, ramValue, options, data) {
     replication_enabled,
     replication_network_timeout,
     replication_slot_budget: pyInt(replication_slot_budget),
+    replica_outage_tolerance: pyInt(replica_outage_tolerance),
     shared_buffers: pyFloat(shared_buffers_bytes),
     shared_buffers_bytes: pyFloat(shared_buffers_bytes),
     shared_buffers_part: pyFloat(shared_buffers_part),
@@ -1524,24 +1398,6 @@ export function makeConf(cpuCores, ramValue, options, data) {
     return { rule_expression, raw_value, formatted_value };
   };
 
-  const base_parameter_values = new Map();
-  if (selected_profiles.length) {
-    const baseRuleContext = { ...rule_context };
-    const baseRuleEvaluator = new RuleEvaluator(baseRuleContext, {
-      allowedCallables: runtime.allowedCallables,
-      allowedAttributeRoots: runtime.allowedAttributeRoots,
-    });
-    for (const [name, baseRule] of base_parameter_rules) {
-      const { raw_value, formatted_value } = calculateRuleValue(
-        baseRule,
-        'base',
-        baseRuleEvaluator,
-      );
-      base_parameter_values.set(name, formatted_value);
-      if (isIdentifier(name)) baseRuleContext[name] = raw_value;
-    }
-  }
-
   // --- rule application ---------------------------------------------------
   const settings_metadata = loadSettingMetadata(pgSettings, pg_version);
   const restart_required = new Set(rules.restart_required_settings);
@@ -1564,14 +1420,6 @@ export function makeConf(cpuCores, ramValue, options, data) {
         parameter: param_name,
         from: parameter_details.get(param_name).source,
         value_from: parameter_details.get(param_name).value,
-        to: source,
-        value_to: formatted_value,
-      });
-    } else if (source !== 'base' && base_parameter_values.has(param_name)) {
-      overrides.push({
-        parameter: param_name,
-        from: 'base',
-        value_from: base_parameter_values.get(param_name),
         to: source,
         value_to: formatted_value,
       });
@@ -1620,11 +1468,13 @@ export function makeConf(cpuCores, ramValue, options, data) {
 
   runSafetyInvariants({
     config_res,
+    major_version,
     synchronous_standby_names,
     pitr_enabled,
     replication_enabled,
     selected_profiles,
     extension_worker_reserve,
+    logical_subscription_count,
     mandatoryExtensions: rules.extensions.mandatory_common,
   });
 
@@ -1639,13 +1489,22 @@ export function makeConf(cpuCores, ramValue, options, data) {
   const autovacuum_work_mem_actual = numberOf(
     sizeFrom(config_res.get('autovacuum_work_mem'), SYS_PG),
   );
-  const hash_multiplier_actual = Number(config_res.get('hash_mem_multiplier') ?? 1.0);
+  const hash_multiplier_actual = Number(config_res.get('hash_mem_multiplier') ?? hash_mem_multiplier);
   const client_memory_envelope =
     actual_active_sessions *
     (temp_buffers_bytes + work_mem_bytes * work_mem_concurrency_factor * hash_multiplier_actual);
   const maintenance_memory_envelope =
     maintenance_work_mem_actual * maint_max_conns +
     autovacuum_work_mem_actual * Math.trunc(Number(config_res.get('autovacuum_max_workers')));
+  if (numberOf(sizeFrom(config_res.get('shared_buffers'), SYS_PG)) > shared_buffers_bytes) {
+    throw new PyValueError('shared_buffers exceeds shared_buffers_part budget');
+  }
+  if (client_memory_envelope > total_ram_in_bytes * client_mem_part) {
+    throw new PyValueError('work_mem and temp_buffers exceed client_mem_part budget');
+  }
+  if (maintenance_memory_envelope > maintenance_budget_bytes) {
+    throw new PyValueError('maintenance and autovacuum exceed maintenance_mem_part budget');
+  }
   let logical_decoding_memory_envelope = 0;
   if (replication_mode === ReplicationMode.LOGICAL && config_res.has('logical_decoding_work_mem')) {
     logical_decoding_memory_envelope =
@@ -1653,16 +1512,15 @@ export function makeConf(cpuCores, ramValue, options, data) {
       Math.max(1, effective_logical_subscriptions);
   }
   const max_worker_processes = Math.trunc(Number(config_res.get('max_worker_processes')));
-  const lock_process_count =
-    actual_max_connections +
-    max_worker_processes +
-    Math.trunc(Number(config_res.get('autovacuum_max_workers'))) +
-    Math.trunc(Number(config_res.get('max_wal_senders')));
-  const lock_memory_envelope =
-    Math.trunc(Number(config_res.get('max_locks_per_transaction'))) * lock_process_count * 270 +
-    Math.trunc(Number(config_res.get('max_pred_locks_per_transaction'))) *
-      actual_max_connections *
-      64;
+  const lock_memory_envelope = lockMemoryBytes(
+    actual_max_connections,
+    max_worker_processes,
+    Number(config_res.get(major_version >= 19 ? 'autovacuum_worker_slots' : 'autovacuum_max_workers')),
+    Number(config_res.get('max_wal_senders')),
+    Number(config_res.get('max_locks_per_transaction')),
+    Number(config_res.get('max_pred_locks_per_transaction')),
+    Number(config_res.get('max_prepared_transactions') ?? 0),
+  );
   const memory_envelope_bytes =
     numberOf(sizeFrom(config_res.get('shared_buffers'), SYS_PG)) +
     client_memory_envelope +
@@ -1687,7 +1545,6 @@ export function makeConf(cpuCores, ramValue, options, data) {
     names.map((name) => `${name}=${config_res.get(name)}`).join(', ');
 
   const advisories = [];
-  const major_version = getMajorVersion(pg_version);
   const retention_setting = config_res.has('wal_keep_size') ? 'wal_keep_size' : 'wal_keep_segments';
 
   if (shared_buffers_part >= 0.35) {
@@ -2044,6 +1901,7 @@ export function makeConf(cpuCores, ramValue, options, data) {
     );
   }
 
+  const { eol_dates: POSTGRESQL_EOL_DATES, support_horizon: SUPPORT_HORIZON } = rules.policy;
   const end_of_life_date = POSTGRESQL_EOL_DATES[pg_version] ?? null;
   const [horizon_year, horizon_remainder] = [
     SUPPORT_HORIZON.slice(0, SUPPORT_HORIZON.indexOf('-')),
@@ -2390,7 +2248,8 @@ export function makeConf(cpuCores, ramValue, options, data) {
     const workers = config_res.get(workerSetting);
     const scope = workerSetting === 'io_workers'
       ? `The ${workers} workers serve every backend`
-      : `The shared worker pool scales up to ${workers} workers`;
+      : `The pool scales from io_min_workers=${config_res.get('io_min_workers')} ` +
+        `to ${workers} workers. PostgreSQL sizes io_max_concurrency at startup`;
     advisories.push(
       advisory(
         'io_method_worker_assumed',
@@ -2405,6 +2264,22 @@ export function makeConf(cpuCores, ramValue, options, data) {
           `${workerSetting}.`,
         'io_method',
         config_res.get('io_method'),
+      ),
+    );
+  }
+
+  const parallelVacuum = config_res.get('autovacuum_max_parallel_workers');
+  if (Number(parallelVacuum) > 0) {
+    advisories.push(
+      advisory(
+        'parallel_autovacuum_shared_pool',
+        'info',
+        `autovacuum_max_parallel_workers=${parallelVacuum} limits each autovacuum ` +
+          'worker during index vacuum and cleanup. These workers share ' +
+          `max_parallel_workers=${config_res.get('max_parallel_workers')} with queries ` +
+          'and maintenance. Check pg_stat_progress_vacuum and query latency under load.',
+        'autovacuum_max_parallel_workers',
+        parallelVacuum,
       ),
     );
   }
@@ -2489,9 +2364,9 @@ export function makeConf(cpuCores, ramValue, options, data) {
     active_query_sessions: actual_active_sessions,
     available_ram_bytes: Math.trunc(total_ram_in_bytes),
     autovacuum_worker_budget: autovacuum_workers,
-    autovacuum_naptime,
-    autovacuum_analyze_scale_factor,
-    autovacuum_vacuum_scale_factor,
+    autovacuum_naptime: (config_res.get('autovacuum_naptime')),
+    autovacuum_analyze_scale_factor: Number(config_res.get('autovacuum_analyze_scale_factor')),
+    autovacuum_vacuum_scale_factor: Number(config_res.get('autovacuum_vacuum_scale_factor')),
     checkpoint_timeout_seconds,
     client_memory_envelope_bytes: Math.trunc(client_memory_envelope),
     connection_capacity,
@@ -2500,7 +2375,7 @@ export function makeConf(cpuCores, ramValue, options, data) {
     disk_score: numberOf(pyRound(closureEnvironment.disk_scores, 4)),
     effective_io_concurrency,
     effective_cache_size_bytes: Math.trunc(effective_cache_size_bytes),
-    default_statistics_target,
+    default_statistics_target: Number(config_res.get('default_statistics_target')),
     statistics_resource_cap,
     statistics_size_multiplier,
     profile_1c_statistics_target,
@@ -2650,11 +2525,13 @@ const TIMEOUT_SECONDS = {
 
 function runSafetyInvariants({
   config_res,
+  major_version,
   synchronous_standby_names,
   pitr_enabled,
   replication_enabled,
   selected_profiles,
   extension_worker_reserve,
+  logical_subscription_count,
   mandatoryExtensions,
 }) {
   const get = (name, fallback) => (config_res.has(name) ? config_res.get(name) : fallback);
@@ -2693,6 +2570,14 @@ function runSafetyInvariants({
     Number(get('max_parallel_workers', config_res.get('max_parallel_workers_per_gather'))),
   );
   const max_logical_workers = asInt('max_logical_replication_workers', 0);
+  if (logical_subscription_count) {
+    const required = logical_subscription_count + Math.max(1, asInt('max_sync_workers_per_subscription'));
+    if (max_logical_workers < required + asInt('max_parallel_apply_workers_per_subscription')
+      || asInt('max_replication_slots') < required
+      || (major_version >= 18 && asInt('max_active_replication_origins') < required)) {
+      throw new PyValueError('Insufficient logical replication capacity for logical_subscription_count');
+    }
+  }
   const required_worker_processes =
     max_parallel_workers + max_logical_workers + extension_worker_reserve + 2;
   if (max_worker_processes < required_worker_processes) {
@@ -2714,6 +2599,13 @@ function runSafetyInvariants({
   }
   if (asInt('max_parallel_maintenance_workers', 0) > max_parallel_workers) {
     throw new PyValueError('max_parallel_maintenance_workers exceeds parallel worker capacity');
+  }
+  const vacuumDemand = asInt('autovacuum_max_parallel_workers') * asInt('autovacuum_max_workers');
+  if (vacuumDemand > Math.max(0, max_parallel_workers - 1)) {
+    throw new PyValueError('autovacuum_max_parallel_workers exceeds shared parallel budget');
+  }
+  if (asInt('io_min_workers') > asInt('io_max_workers')) {
+    throw new PyValueError('io_min_workers must not exceed io_max_workers');
   }
 
   const reserved_connection_total =
@@ -2769,16 +2661,19 @@ function runSafetyInvariants({
   ) {
     throw new PyValueError('io_combine_limit must not exceed io_max_combine_limit');
   }
-  if (
-    config_res.has('vacuum_buffer_usage_limit') &&
-    numberOf(sizeFrom(get('vacuum_buffer_usage_limit'), SYS_PG)) >
-      numberOf(sizeFrom(get('shared_buffers'), SYS_PG)) / 8
-  ) {
-    throw new PyValueError('vacuum_buffer_usage_limit must not exceed shared_buffers / 8');
+  if (config_res.has('vacuum_buffer_usage_limit')) {
+    const vacuumBytes = numberOf(sizeFrom(get('vacuum_buffer_usage_limit'), SYS_PG));
+    if (vacuumBytes > 0 && vacuumBytes < 128 * 1024) {
+      throw new PyValueError('vacuum_buffer_usage_limit must be zero or at least 128kB');
+    }
+    if (vacuumBytes > Math.max(128 * 1024, numberOf(sizeFrom(get('shared_buffers'), SYS_PG)) / 8)) {
+      throw new PyValueError('vacuum_buffer_usage_limit must not exceed shared_buffers / 8');
+    }
   }
   if (selected_profiles.includes('profile_1c')) {
-    if (asInt('max_locks_per_transaction') < 512) {
-      throw new PyValueError('profile_1c requires at least 512 locks per transaction');
+    const minimumLocks = major_version >= 19 ? 1024 : 512;
+    if (asInt('max_locks_per_transaction') < minimumLocks) {
+      throw new PyValueError(`profile_1c requires at least ${minimumLocks} locks per transaction`);
     }
     if (asInt('max_parallel_workers_per_gather') !== 0) {
       throw new PyValueError('profile_1c requires parallel query execution to be disabled');

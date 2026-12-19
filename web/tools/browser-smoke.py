@@ -751,6 +751,17 @@ def main() -> int:
         check(conf_96 != conf, "the configuration did not change with the major version")
 
         page.click("#tab-main")
+        select("#field-pg_version", "19")
+        conf_19 = generated_conf(page)
+        check("io_workers" not in conf_19, "PG19 still uses the fixed PG18 worker pool")
+        check("io_max_concurrency" not in conf_19, "PG19 overrides automatic I/O sizing")
+        check(
+            1 <= int(conf_19["io_min_workers"]) <= int(conf_19["io_max_workers"]),
+            "invalid PG19 pool limits",
+        )
+        check(conf_19["auto_explain.log_io"] == "on", "PG19 I/O diagnostics are missing")
+
+        page.click("#tab-main")
         select("#field-pg_version", "18")
         fill("#readout-db_ram", "128Gi")
         page.click("#main-output-tab-conf")
@@ -827,10 +838,12 @@ def main() -> int:
             "user text was turned into markup",
         )
         fill("#field-synchronous_standby_names", "")
-        fill("#field-synchronous_standby_names", "standby'one")
+        fill("#field-synchronous_standby_names", "ANY 7 (*)")
+        check(page.locator("#error").is_visible(), "impossible replication quorum was accepted")
+        fill("#field-synchronous_standby_names", '"standby\'one"')
         check(not page.locator("#error").is_visible(), "a quoted standby name was rejected")
         check(
-            generated_conf(page)["synchronous_standby_names"] == "'standby''one'",
+            generated_conf(page)["synchronous_standby_names"] == "'\"standby''one\"'",
             "a quote in synchronous_standby_names was not escaped for postgresql.conf",
         )
         fill("#field-synchronous_standby_names", "")
@@ -1012,6 +1025,11 @@ def main() -> int:
         check(
             "Read as CSV without a header row" in summary and "1 differ, 1 match" in summary,
             f"a headerless export is not read in the snapshot's units: {summary}",
+        )
+        page.fill("#diff-input", "fsync=on\nFSYNC=off\nlog_file_mode=0600")
+        check(
+            diff_rows.count() == 1 and "fsync" in diff_rows.first.inner_text(),
+            "a later uppercase FSYNC was ignored or octal mode was misread",
         )
         page.fill("#diff-input", "")
         check(

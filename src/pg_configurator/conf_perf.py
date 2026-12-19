@@ -298,16 +298,31 @@ perf_alg_set = {
         {"name": "autovacuum_vacuum_max_threshold", "const": "100000"},
         {"name": "io_method", "const": "worker"},
         {"name": "io_workers", "alg": "io_workers", "to_unit": "as_is"},
-        {"name": "io_max_concurrency", "const": "-1"},
+        # Automatic I/O concurrency must stay implicit on reload.
+        {
+            "name": "max_active_replication_origins",
+            "alg": "max(10, replication_slot_budget) if logical_worker_budget else 10",
+            "to_unit": "as_is",
+        },
         {
             "name": "idle_replication_slot_timeout",
-            "alg": "'1d' if replication_slot_budget else '0'",
+            # Leave an hour for reconnect after the requested outage.
+            "alg": "max(86400, replica_outage_tolerance + 3600) if replication_slot_budget else 0",
             "to_unit": "as_is",
         },
     ],
     "19": [
         {"__parent": "18"},
         {"name": "io_workers", "alg": "deprecated"},
-        {"name": "io_max_workers", "alg": "io_workers", "to_unit": "as_is"},
+        # Leave automatic concurrency and build-dependent TOAST compression
+        # to the server. An explicit -1 can mark a reload as pending restart.
+        {"name": "default_toast_compression", "alg": "deprecated"},
+        {"name": "io_min_workers", "alg": "io_min_workers", "to_unit": "as_is"},
+        {"name": "io_max_workers", "alg": "io_max_workers", "to_unit": "as_is"},
+        {
+            "name": "autovacuum_max_parallel_workers",
+            "alg": "autovacuum_max_parallel_workers",
+            "to_unit": "as_is",
+        },
     ],
 }

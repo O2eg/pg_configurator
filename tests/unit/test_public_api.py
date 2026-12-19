@@ -214,7 +214,7 @@ class TestPublicAPI(unittest.TestCase):
 
         self.assertEqual("worker", config["io_method"])
         self.assertIn("io_workers", config)
-        self.assertIn("io_max_concurrency", config)
+        self.assertNotIn("io_max_concurrency", config)
         self.assertIn("autovacuum_worker_slots", config)
         self.assertIn("autovacuum_vacuum_max_threshold", config)
         self.assertIn("idle_replication_slot_timeout", config)

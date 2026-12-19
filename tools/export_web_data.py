@@ -54,6 +54,7 @@ if str(ROOT / "src") not in sys.path:
     sys.path.insert(0, str(ROOT / "src"))
 
 from pg_configurator import configurator as configurator_module  # noqa: E402
+from pg_configurator import tuning  # noqa: E402
 from pg_configurator.conf_common import (  # noqa: E402
     EXTENSION_PRELOAD_ORDER,
     EXTENSION_SPECS,
@@ -84,14 +85,6 @@ SCHEMA_VERSION = "pg_configurator/web-data-v1"
 # the browser as an unresolvable rule reference, so it is excluded from the
 # expression table by name rather than by syntax.
 DEPRECATED_SENTINEL = "deprecated"
-
-# Keys that exist only while a configuration is being calculated. ``make_conf``
-# tags rules with ``_source`` and, because ``prepare_alg_set`` returns entries
-# that alias the module-level mappings rather than its own deep copy, the tag
-# reaches the bundled rule data and stays there for the life of the process.
-# The export must describe the rules as authored, so it strips them; a rule key
-# that is not runtime-only and not in the known domain still aborts the export.
-RUNTIME_ONLY_RULE_KEYS = frozenset({"_source"})
 
 # Defaults that argparse reads from the host through psutil. Baking them into
 # a generated file would make the export machine-dependent and break --check on
@@ -361,15 +354,8 @@ def _evaluation_contract() -> dict[str, Any]:
 def sanitize_rule_set(
     versioned: dict[str, list[dict[str, Any]]],
 ) -> dict[str, list[dict[str, Any]]]:
-    """Copy one versioned rule set, dropping calculation-time markers."""
-
-    return {
-        version: [
-            {key: value for key, value in rule.items() if key not in RUNTIME_ONLY_RULE_KEYS}
-            for rule in rules
-        ]
-        for version, rules in versioned.items()
-    }
+    """Keep authored keys intact so the exporter can detect unexpected runtime state."""
+    return {version: [dict(rule) for rule in rules] for version, rules in versioned.items()}
 
 
 def _profile_descriptions() -> dict[str, str | None]:
@@ -470,6 +456,18 @@ def export_rules() -> dict[str, Any]:
         "deprecated_sentinel": DEPRECATED_SENTINEL,
         "to_unit_domain": sorted(to_units),
         "unit_postfix_domain": sorted(unit_postfixes),
+        "policy": {
+            "standby_token": tuning.STANDBY_TOKEN,
+            "standby_error": tuning.STANDBY_ERROR,
+            "quorum_error": tuning.QUORUM_ERROR,
+            "worker_limit": tuning.WORKER_LIMIT,
+            "worker_error": tuning.WORKER_ERROR,
+            "workloads": tuning.WORKLOADS,
+            "memory_limits": PGConfigurator.memory_budget_part_limits,
+            "memory_total_limit": PGConfigurator.memory_budget_total_limit,
+            "eol_dates": PGConfigurator.postgresql_eol_dates,
+            "support_horizon": PGConfigurator.support_horizon,
+        },
         "rule_sets": rule_sets,
         "expressions": expressions,
         "evaluation_contract": _evaluation_contract(),

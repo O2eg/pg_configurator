@@ -24,6 +24,7 @@ import os
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -43,6 +44,7 @@ BASE = ["--db-cpu=8", "--db-ram=32Gi"]
 # argparse behaviours a user relies on, not only the calculation.
 ACCEPTED = [
     (["--pg-version=18"], "defaults"),
+    (["--pg-version=19"], "dynamic-io-workers"),
     (["--pg-version=9.6"], "oldest-major"),
     (["--pg-version=12", "--db-duty=oltp"], "duty"),
     (["--db-cpu", "16", "--db-ram", "64Gi", "--pg-version", "17"], "space-separated"),
@@ -91,7 +93,17 @@ REJECTED = [
         ["--pg-version=18", "--synchronous-standby-names=standby1'\nfsync = off\n#"],
         "sync-conf-injection",
     ),
-    (["--db-cpu=96", "--db-ram=8Gi"], "envelope"),
+    (
+        [
+            "--db-cpu=96",
+            "--db-ram=8Gi",
+            "--pg-version=19",
+            "--conf-profiles=profile_1c",
+            "--replication-mode=logical",
+            "--logical-subscription-count=17",
+        ],
+        "envelope",
+    ),
     (["--db-cpu=500m", "--db-ram=512Mi"], "reserve-below-min-conns"),
     # An option still waiting for a value never swallows the next option, known
     # or not; a flag never accepts one at all. Both used to pass here and change
@@ -175,7 +187,7 @@ class TestCommandLineParity(unittest.TestCase):
                 self.assertEqual(expected["stdout"], actual["stdout"])
 
     def test_patroni_document_recovers_raw_quoted_values(self):
-        raw_value = r"standby'one\west"
+        raw_value = r'''"standby'one\west"'''
         command = [
             *BASE,
             "--pg-version=18",
@@ -302,6 +314,45 @@ class TestCommandLineParity(unittest.TestCase):
             expected = python_cli(command)
             actual = node_cli(command, self.node)
             self.assertEqual(expected["stdout"], actual["stdout"])
+
+    def test_boolean_is_not_a_standby_name(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "input.json"
+            path.write_text(json.dumps({"synchronous_standby_names": False}))
+            for output in (
+                python_cli([f"--input-json={path}"]),
+                node_cli([f"--input-json={path}"], self.node),
+            ):
+                self.assertEqual(2, output["exit"])
+                self.assertIn(
+                    "synchronous_standby_names must be a string",
+                    output.get("stderr") or output.get("error"),
+                )
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "uses the Linux file size limit")
+    def test_write_failure_keeps_the_working_file(self):
+        # Apply the limit only to the child CLI. Its temporary file will hit EFBIG.
+        wrapper = (
+            "import os, resource, signal, sys; "
+            "signal.signal(signal.SIGXFSZ,signal.SIG_IGN); "
+            "resource.setrlimit(resource.RLIMIT_FSIZE,(192,192)); "
+            "os.execv(sys.argv[1], sys.argv[1:])"
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "postgresql.conf"
+            for cli in ([sys.executable, "-B", "-m", "pg_configurator"], [self.node, str(CLI)]):
+                with self.subTest(cli=cli):
+                    target.write_text("fsync=on\n")
+                    result = subprocess.run(
+                        [sys.executable, "-c", wrapper, *cli, *BASE, f"--out={target}"],
+                        text=True,
+                        capture_output=True,
+                        check=False,
+                    )
+                    self.assertEqual(6, result.returncode, result.stderr)
+                    self.assertIn("file too large", result.stderr.lower())
+                    self.assertEqual("fsync=on\n", target.read_text())
+                    self.assertEqual([target], list(target.parent.iterdir()))
 
     def test_out_writes_the_file_and_rotates_a_previous_one(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -31,7 +31,7 @@ from pg_configurator.configurator import PGConfigurator
 ROOT = Path(__file__).resolve().parents[2]
 RUNNER = ROOT / "web" / "tools" / "parity-runner.mjs"
 
-ALL_VERSIONS = ("9.6", "10", "11", "12", "13", "14", "15", "16", "17", "18")
+ALL_VERSIONS = tuple(PGConfigurator.known_versions)
 DUTIES = ("statistic", "mixed", "oltp", "financial")
 DISK_TYPES = ("SATA", "SAS", "SSD", "NVME", "NETWORK")
 PROFILE_SETS = (
@@ -62,7 +62,7 @@ def valid_cases():
     for version in ALL_VERSIONS:
         cases.append(_case(f"major-{version}", pg_version=version))
     # every duty on the newest and the oldest major
-    for version in ("9.6", "18"):
+    for version in ("9.6", "18", "19"):
         for duty in DUTIES:
             cases.append(_case(f"duty-{duty}-{version}", pg_version=version, duty_db=duty))
     # every disk type, and an explicit score
@@ -72,7 +72,7 @@ def valid_cases():
         cases.append(_case(f"disk-score-{score}", pg_version="18", disk_score=score))
     # profiles, including both orderings of an overlapping pair
     for profiles in PROFILE_SETS:
-        for version in ("14", "18"):
+        for version in ("14", "18", "19"):
             cases.append(
                 _case(
                     f"profiles-{profiles or 'none'}-{version}",
@@ -82,6 +82,18 @@ def valid_cases():
             )
     # replication shapes
     cases += [
+        _case("pg19-slow", pg_version="19", disk_score=15),
+        _case("pg19-small", pg_version="19", cpu_cores="500m", ram_value="2Gi"),
+        _case(
+            "pg19-nvme",
+            pg_version="19",
+            cpu_cores="64",
+            ram_value="64Gi",
+            disk_type="NVME",
+            duty_db="statistic",
+            replication_mode="logical",
+            logical_subscription_count=2,
+        ),
         _case("replication-none", pg_version="18", replication_mode="none", pitr_enabled=False),
         _case("replication-none-pitr", pg_version="18", replication_mode="none"),
         _case("replication-physical-3", pg_version="18", replica_count=3),
@@ -106,13 +118,53 @@ def valid_cases():
         ),
         # every standby named is required: one name, and a count equal to the list
         _case("sync-single", pg_version="18", duty_db="financial", synchronous_standby_names="s1"),
-        _case("sync-all-required", pg_version="16", synchronous_standby_names="FIRST 2 (a, b)"),
+        _case(
+            "sync-all-required",
+            pg_version="16",
+            replica_count=2,
+            synchronous_standby_names="FIRST 2 (a, b)",
+        ),
         _case("sync-count-only-96", pg_version="9.6", synchronous_standby_names="1 (a, b)"),
+        _case(
+            "sync-delimiters",
+            pg_version="19",
+            replica_count=3,
+            synchronous_standby_names='ANY 2 ("a,(""b)", "FIRST", 42)',
+        ),
+        _case(
+            "sync-multi-wildcard",
+            pg_version="18",
+            replica_count=2,
+            synchronous_standby_names="2 (*)",
+        ),
+        _case(
+            "logical-origins",
+            pg_version="19",
+            replication_mode="logical",
+            logical_subscription_count=17,
+        ),
+        _case(
+            "slot-outage", pg_version="18", replica_outage_tolerance=172800, peak_wal_rate="32Ki"
+        ),
+        _case(
+            "vacuum-small",
+            pg_version="19",
+            shared_buffers_part=0.00005,
+            maintenance_mem_part=0.0001,
+        ),
+        _case("memory-client", pg_version="19", cpu_cores="12", ram_value="2Gi"),
+        _case(
+            "profile-wal",
+            pg_version="19",
+            duty_db="financial",
+            conf_profiles="profile_1c",
+            wal_disk_budget="8Gi",
+        ),
         _case("sync-star", pg_version="18", synchronous_standby_names="*"),
         _case(
             "sync-special-name",
             pg_version="18",
-            synchronous_standby_names=r"standby'one\west",
+            synchronous_standby_names=r'''"standby'one\west"''',
         ),
         _case("replication-physical-zero", pg_version="18", replica_count=0),
         _case("replication-none-count", pg_version="18", replication_mode="none", replica_count=3),
@@ -185,6 +237,25 @@ def invalid_cases():
     """Inputs both implementations must reject, with the same message."""
 
     return [
+        _case("bad-quorum", pg_version="19", synchronous_standby_names="ANY 7 (*)"),
+        _case("bad-quorum-count", pg_version="19", synchronous_standby_names="ANY (a,b)"),
+        _case(
+            "bad-quorum-duplicate",
+            pg_version="19",
+            replica_count=2,
+            synchronous_standby_names='2 ("A",a)',
+        ),
+        _case("bad-quorum-zero", pg_version="19", synchronous_standby_names="0 (a)"),
+        _case("bad-standby-type", pg_version="19", synchronous_standby_names=False),
+        _case(
+            "bad-logical-capacity",
+            pg_version="19",
+            replication_mode="logical",
+            logical_subscription_count=100,
+        ),
+        _case("bad-maintenance", pg_version="19", maintenance_mem_part=0.000002),
+        _case("bad-shared", pg_version="19", shared_buffers_part=0.0000005),
+        _case("bad-client", pg_version="19", client_mem_part=0.000001),
         _case("bad-version", pg_version="7.4"),
         _case("bad-duty", pg_version="18", duty_db="archive"),
         _case("bad-disk", pg_version="18", disk_type="tape"),
@@ -401,6 +472,14 @@ class TestConfigurationParity(unittest.TestCase):
             if "error" in expected:
                 continue
             yield label, expected, self.actual[label]
+
+    def test_validation_matrix_has_the_declared_outcomes(self):
+        for case in valid_cases():
+            with self.subTest(case=case["label"]):
+                self.assertNotIn("error", self.expected[case["label"]])
+        for case in invalid_cases():
+            with self.subTest(case=case["label"]):
+                self.assertIn("error", self.expected[case["label"]])
 
     def test_generated_settings_match(self):
         for label, expected, actual in self._valid_pairs():

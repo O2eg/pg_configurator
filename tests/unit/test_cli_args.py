@@ -143,6 +143,9 @@ class TestCLIArguments(unittest.TestCase):
             payload["result"]["machine_interface"]["capabilities_option"],
         )
         self.assertIn("generate", payload["result"]["commands"])
+        self.assertEqual(
+            list(PGConfigurator.known_versions), payload["result"]["postgresql_majors"]
+        )
 
     def test_orchestration_plumbing_is_hidden_from_human_help(self):
         help_text = PGConfigurator.get_arg_parser().format_help()

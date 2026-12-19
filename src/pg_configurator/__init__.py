@@ -6,9 +6,11 @@ from pg_configurator.configurator import (
     ReplicationMode,
     run_pgc,
 )
+from pg_configurator.result import Configuration
 from pg_configurator.version import __version__
 
 __all__ = [
+    "Configuration",
     "PGConfigurator",
     "PGConfiguratorResult",
     "ReplicationMode",

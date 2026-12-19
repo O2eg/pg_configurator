@@ -56,6 +56,7 @@ CLOSURE_ENVIRONMENT = (
 MAX_SAFE_INTEGER = 2**53 - 1
 
 CASES = (
+    ("baseline-19", {"pg_version": "19"}),
     ("baseline-18", {"pg_version": "18"}),
     ("baseline-9.6", {"pg_version": "9.6"}),
     ("oltp-small", {"pg_version": "17", "duty_db": "oltp", "cpu_cores": "2", "ram_value": "4Gi"}),
